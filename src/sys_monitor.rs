@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::FILETIME;
-use windows::Win32::NetworkManagement::IpHelper::{GetIfTable, MIB_IFTABLE};
+use windows::Win32::NetworkManagement::IpHelper::{GetIfTable, MIB_IFROW, MIB_IFTABLE};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
 
@@ -20,7 +21,7 @@ pub struct SysMonitor {
     last_sample: Option<Instant>,
     prev_idle: u64,
     prev_total: u64,
-    prev_net_bytes: u64,
+    prev_net_counters: HashMap<u32, (u32, u32)>,
     pub stats: SysStats,
 }
 
@@ -30,7 +31,7 @@ impl SysMonitor {
             last_sample: None,
             prev_idle: 0,
             prev_total: 0,
-            prev_net_bytes: 0,
+            prev_net_counters: HashMap::new(),
             stats: SysStats {
                 cpu_pct: 0,
                 ram_pct: 0,
@@ -87,15 +88,16 @@ impl SysMonitor {
             self.stats.ram_pct = ms.dwMemoryLoad.min(100);
         }
 
-        // 3. Network speed via GetIfTable (non-loopback interfaces)
-        let bytes = read_total_net_bytes();
-        if elapsed_s > 0.0 && self.prev_net_bytes > 0 && bytes >= self.prev_net_bytes {
-            let bps = ((bytes - self.prev_net_bytes) as f64) / elapsed_s;
+        // 3. Network speed via GetIfTable (non-loopback interfaces, wrap-safe u32 deltas)
+        let curr = read_net_counters();
+        if elapsed_s > 0.0 && !self.prev_net_counters.is_empty() {
+            let delta = compute_net_delta(&self.prev_net_counters, &curr);
+            let bps = (delta as f64) / elapsed_s;
             self.stats.net_label = format_net_speed(bps);
         } else {
             self.stats.net_label = "0K".to_string();
         }
-        self.prev_net_bytes = bytes;
+        self.prev_net_counters = curr;
 
         self.stats != old
     }
@@ -105,32 +107,55 @@ fn ft_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
-fn read_total_net_bytes() -> u64 {
+/// Computes total transferred bytes across interfaces using 32-bit wrapping subtraction
+/// so 4 GiB counter wrap-arounds never cause throughput to drop to 0.
+pub(crate) fn compute_net_delta(
+    prev: &HashMap<u32, (u32, u32)>,
+    curr: &HashMap<u32, (u32, u32)>,
+) -> u64 {
+    let mut total: u64 = 0;
+    for (idx, &(in_oct, out_oct)) in curr {
+        if let Some(&(prev_in, prev_out)) = prev.get(idx) {
+            total = total
+                .saturating_add(in_oct.wrapping_sub(prev_in) as u64)
+                .saturating_add(out_oct.wrapping_sub(prev_out) as u64);
+        }
+    }
+    total
+}
+
+fn read_net_counters() -> HashMap<u32, (u32, u32)> {
     unsafe {
         let mut size: u32 = 0;
         let _ = GetIfTable(None, &mut size, false);
         if size == 0 || size > 512 * 1024 {
-            return 0;
+            return HashMap::new();
         }
-        let mut buf = vec![0u8; size as usize];
+        // Allocate u32-backed buffer to satisfy MIB_IFTABLE 4-byte alignment
+        let word_len = (size as usize).div_ceil(std::mem::size_of::<u32>());
+        let mut buf = vec![0u32; word_len];
+        let mut buf_bytes = (buf.len() * std::mem::size_of::<u32>()) as u32;
         let table_ptr = buf.as_mut_ptr() as *mut MIB_IFTABLE;
-        if GetIfTable(Some(table_ptr), &mut size, false) != 0 {
-            return 0;
+        if GetIfTable(Some(table_ptr), &mut buf_bytes, false) != 0 {
+            return HashMap::new();
         }
+        let header_bytes = std::mem::size_of::<u32>();
+        let row_bytes = std::mem::size_of::<MIB_IFROW>();
+        let avail_bytes = (buf.len() * std::mem::size_of::<u32>()).saturating_sub(header_bytes);
+        let max_rows = avail_bytes / row_bytes;
+
         let table = &*table_ptr;
-        let count = table.dwNumEntries as usize;
+        let count = (table.dwNumEntries as usize).min(max_rows);
         let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
-        let mut sum: u64 = 0;
+        let mut map = HashMap::with_capacity(count);
         for r in rows {
             // Skip software loopback (dwType == 24)
             if r.dwType == 24 {
                 continue;
             }
-            sum = sum
-                .saturating_add(r.dwInOctets as u64)
-                .saturating_add(r.dwOutOctets as u64);
+            map.insert(r.dwIndex, (r.dwInOctets, r.dwOutOctets));
         }
-        sum
+        map
     }
 }
 
@@ -503,4 +528,34 @@ fn fetch_weather_wttr_simple() -> Option<WeatherData> {
         hourly: Vec::new(),
         forecast: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn net_delta_handles_u32_wraparound() {
+        let mut prev = HashMap::new();
+        let mut curr = HashMap::new();
+        // Interface 1 wraps around u32::MAX on both rx and tx
+        prev.insert(1, (u32::MAX - 500, u32::MAX - 10));
+        curr.insert(1, (1500, 90));
+
+        let delta = compute_net_delta(&prev, &curr);
+        // (501 + 1500) + (11 + 90) = 2001 + 101 = 2102
+        assert_eq!(delta, 2102);
+    }
+
+    #[test]
+    fn net_delta_ignores_newly_added_interface_baseline() {
+        let mut prev = HashMap::new();
+        let mut curr = HashMap::new();
+        prev.insert(1, (1000, 2000));
+        curr.insert(1, (1500, 2500));
+        // Newly appearing adapter should not spike throughput
+        curr.insert(2, (999_999, 888_888));
+
+        assert_eq!(compute_net_delta(&prev, &curr), 1000);
+    }
 }

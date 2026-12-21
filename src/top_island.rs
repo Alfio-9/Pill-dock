@@ -3063,6 +3063,32 @@ fn format_italian_clock(fmt: ClockFormat, show_seconds: bool) -> String {
     }
 }
 
+static TOP_ISLAND_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct TopBusyGuard;
+
+impl TopBusyGuard {
+    #[inline]
+    fn try_enter() -> Option<Self> {
+        TOP_ISLAND_BUSY
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::Acquire,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for TopBusyGuard {
+    #[inline]
+    fn drop(&mut self) {
+        TOP_ISLAND_BUSY.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 unsafe extern "system" fn top_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -3079,6 +3105,9 @@ unsafe extern "system" fn top_wnd_proc(
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
+    let Some(_guard) = TopBusyGuard::try_enter() else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
     let top = &mut *ptr;
 
     match msg {

@@ -2,15 +2,150 @@ use std::f32::consts::TAU;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use windows::core::GUID;
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    WAVEFORMATEX,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_MULTITHREADED,
 };
+
+const WAVE_FORMAT_PCM: u16 = 0x0001;
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+    GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SampleFormat {
+    Float32,
+    Pcm16,
+    Pcm24,
+    Pcm32,
+    Unsupported,
+}
+
+impl SampleFormat {
+    fn bytes_per_sample(self) -> usize {
+        match self {
+            SampleFormat::Float32 | SampleFormat::Pcm32 => 4,
+            SampleFormat::Pcm24 => 3,
+            SampleFormat::Pcm16 => 2,
+            SampleFormat::Unsupported => 0,
+        }
+    }
+}
+
+pub(crate) fn classify_sample_format(
+    format_tag: u16,
+    bits_per_sample: u16,
+    subformat: Option<GUID>,
+) -> SampleFormat {
+    let is_float = match format_tag {
+        WAVE_FORMAT_IEEE_FLOAT => true,
+        WAVE_FORMAT_EXTENSIBLE => subformat == Some(KSDATAFORMAT_SUBTYPE_IEEE_FLOAT),
+        _ => false,
+    };
+    let is_pcm = match format_tag {
+        WAVE_FORMAT_PCM => true,
+        WAVE_FORMAT_EXTENSIBLE => subformat == Some(KSDATAFORMAT_SUBTYPE_PCM),
+        _ => false,
+    };
+
+    if is_float && bits_per_sample == 32 {
+        SampleFormat::Float32
+    } else if is_pcm {
+        match bits_per_sample {
+            16 => SampleFormat::Pcm16,
+            24 => SampleFormat::Pcm24,
+            32 => SampleFormat::Pcm32,
+            _ => SampleFormat::Unsupported,
+        }
+    } else {
+        SampleFormat::Unsupported
+    }
+}
+
+unsafe fn detect_sample_format(mix_ptr: *const WAVEFORMATEX) -> SampleFormat {
+    let wf = std::ptr::read_unaligned(mix_ptr);
+    let subformat = if wf.wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf.cbSize >= 22 {
+        let ext = std::ptr::read_unaligned(mix_ptr as *const WAVEFORMATEXTENSIBLE);
+        Some(ext.SubFormat)
+    } else {
+        None
+    };
+    classify_sample_format(wf.wFormatTag, wf.wBitsPerSample, subformat)
+}
+
+pub(crate) fn decode_mono_samples(
+    raw: &[u8],
+    frames: usize,
+    channels: usize,
+    fmt: SampleFormat,
+    out: &mut Vec<f32>,
+) {
+    let bps = fmt.bytes_per_sample();
+    if bps == 0 || channels == 0 || frames == 0 {
+        return;
+    }
+    let frame_bytes = channels.saturating_mul(bps);
+    if frame_bytes == 0 {
+        return;
+    }
+    let safe_frames = frames.min(raw.len() / frame_bytes);
+    let inv_ch = 1.0 / (channels as f32);
+
+    for f in 0..safe_frames {
+        let base = f * frame_bytes;
+        let mut sum = 0.0_f32;
+        for c in 0..channels {
+            let off = base + c * bps;
+            let sample = match fmt {
+                SampleFormat::Float32 => {
+                    let v = f32::from_le_bytes([
+                        raw[off],
+                        raw[off + 1],
+                        raw[off + 2],
+                        raw[off + 3],
+                    ]);
+                    if v.is_finite() {
+                        v.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                }
+                SampleFormat::Pcm16 => {
+                    let v = i16::from_le_bytes([raw[off], raw[off + 1]]);
+                    (v as f32) / 32768.0
+                }
+                SampleFormat::Pcm24 => {
+                    // Sign-extend 24-bit signed little-endian integer into i32
+                    let v = ((raw[off] as i32) << 8
+                        | (raw[off + 1] as i32) << 16
+                        | (raw[off + 2] as i32) << 24)
+                        >> 8;
+                    (v as f32) / 8_388_608.0
+                }
+                SampleFormat::Pcm32 => {
+                    let v = i32::from_le_bytes([
+                        raw[off],
+                        raw[off + 1],
+                        raw[off + 2],
+                        raw[off + 3],
+                    ]);
+                    (v as f32) / 2_147_483_648.0
+                }
+                SampleFormat::Unsupported => 0.0,
+            };
+            sum += sample;
+        }
+        out.push(sum * inv_ch);
+    }
+}
 
 pub const VIZ_BANDS: usize = 12;
 
@@ -113,11 +248,10 @@ fn run_capture_session(
         if mix_ptr.is_null() {
             return Ok(());
         }
-        let wf: WAVEFORMATEX = *mix_ptr;
+        let wf: WAVEFORMATEX = std::ptr::read_unaligned(mix_ptr);
         let sample_rate = wf.nSamplesPerSec.max(8000) as f32;
         let channels = wf.nChannels.max(1) as usize;
-        let bits = wf.wBitsPerSample;
-        let is_float = bits == 32;
+        let sample_fmt = detect_sample_format(mix_ptr);
 
         // 40ms shared loopback buffer
         let hns_duration: i64 = 400_000;
@@ -176,26 +310,11 @@ fn run_capture_session(
                 let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
                 if !is_silent && !data_ptr.is_null() && num_frames > 0 && mono_buf.len() < 512 {
                     let take = (num_frames as usize).min(512 - mono_buf.len());
-                    if is_float {
-                        let slice =
-                            std::slice::from_raw_parts(data_ptr as *const f32, take * channels);
-                        for f in 0..take {
-                            let mut sum = 0.0_f32;
-                            for c in 0..channels {
-                                sum += slice[f * channels + c];
-                            }
-                            mono_buf.push(sum / channels as f32);
-                        }
-                    } else if bits == 16 {
-                        let slice =
-                            std::slice::from_raw_parts(data_ptr as *const i16, take * channels);
-                        for f in 0..take {
-                            let mut sum = 0.0_f32;
-                            for c in 0..channels {
-                                sum += (slice[f * channels + c] as f32) / 32768.0;
-                            }
-                            mono_buf.push(sum / channels as f32);
-                        }
+                    let bps = sample_fmt.bytes_per_sample();
+                    if bps > 0 {
+                        let byte_len = take.saturating_mul(channels).saturating_mul(bps);
+                        let raw = std::slice::from_raw_parts(data_ptr as *const u8, byte_len);
+                        decode_mono_samples(raw, take, channels, sample_fmt, &mut mono_buf);
                     }
                 }
 
@@ -253,5 +372,63 @@ fn run_capture_session(
 
         let _ = audio_client.Stop();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_distinguishes_32bit_pcm_from_32bit_float() {
+        assert_eq!(
+            classify_sample_format(WAVE_FORMAT_IEEE_FLOAT, 32, None),
+            SampleFormat::Float32
+        );
+        assert_eq!(
+            classify_sample_format(WAVE_FORMAT_PCM, 32, None),
+            SampleFormat::Pcm32
+        );
+        assert_eq!(
+            classify_sample_format(WAVE_FORMAT_EXTENSIBLE, 32, Some(KSDATAFORMAT_SUBTYPE_PCM)),
+            SampleFormat::Pcm32
+        );
+        assert_eq!(
+            classify_sample_format(
+                WAVE_FORMAT_EXTENSIBLE,
+                32,
+                Some(KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)
+            ),
+            SampleFormat::Float32
+        );
+        assert_eq!(
+            classify_sample_format(WAVE_FORMAT_PCM, 24, None),
+            SampleFormat::Pcm24
+        );
+    }
+
+    #[test]
+    fn decode_mono_samples_supports_pcm32_pcm24_pcm16_and_sanitizes_nan() {
+        // 32-bit signed PCM: half-scale positive on 2 channels
+        let mut raw_pcm32 = Vec::new();
+        raw_pcm32.extend_from_slice(&(i32::MAX / 2).to_le_bytes());
+        raw_pcm32.extend_from_slice(&(i32::MAX / 2).to_le_bytes());
+        let mut out = Vec::new();
+        decode_mono_samples(&raw_pcm32, 1, 2, SampleFormat::Pcm32, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!((out[0] - 0.5).abs() < 1e-4);
+
+        // 24-bit signed PCM: -0.5 on mono (-4_194_304 = 0xC00000 -> [0x00, 0x00, 0xC0])
+        out.clear();
+        let raw_pcm24 = [0x00u8, 0x00, 0xC0];
+        decode_mono_samples(&raw_pcm24, 1, 1, SampleFormat::Pcm24, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!((out[0] + 0.5).abs() < 1e-4);
+
+        // Float32 with NaN should be sanitized to 0.0
+        out.clear();
+        let raw_nan = f32::NAN.to_le_bytes();
+        decode_mono_samples(&raw_nan, 1, 1, SampleFormat::Float32, &mut out);
+        assert_eq!(out, vec![0.0]);
     }
 }

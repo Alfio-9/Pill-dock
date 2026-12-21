@@ -140,6 +140,9 @@ impl LayeredSurface {
         let h = height.max(1);
         unsafe {
             let hdc = CreateCompatibleDC(None);
+            if hdc.is_invalid() {
+                return Err(windows::core::Error::from_win32());
+            }
             let bi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -154,7 +157,13 @@ impl LayeredSurface {
             };
 
             let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-            let hbmp = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)?;
+            let hbmp = match CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) {
+                Ok(bmp) => bmp,
+                Err(e) => {
+                    let _ = DeleteDC(hdc);
+                    return Err(e);
+                }
+            };
             let old_obj = SelectObject(hdc, HGDIOBJ(hbmp.0));
 
             Ok(Self {
@@ -170,7 +179,9 @@ impl LayeredSurface {
 
     pub fn clear_transparent(&mut self) {
         if !self.bits.is_null() {
-            let byte_len = (self.width * self.height * 4) as usize;
+            let byte_len = (self.width as usize)
+                .saturating_mul(self.height as usize)
+                .saturating_mul(4);
             unsafe {
                 std::ptr::write_bytes(self.bits, 0, byte_len);
             }

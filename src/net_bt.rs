@@ -6,7 +6,7 @@ use windows::Win32::Devices::Bluetooth::{
     BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice,
     BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS,
 };
-use windows::Win32::NetworkManagement::IpHelper::{GetIfTable, MIB_IFTABLE};
+use windows::Win32::NetworkManagement::IpHelper::{GetIfTable, MIB_IFROW, MIB_IFTABLE};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
 };
@@ -34,13 +34,22 @@ pub fn query_ethernet_status() -> Option<String> {
         if size == 0 || size > 512 * 1024 {
             return None;
         }
-        let mut buf = vec![0u8; size as usize];
+        // Allocate u32-backed buffer to satisfy MIB_IFTABLE 4-byte alignment
+        let word_len = (size as usize).div_ceil(std::mem::size_of::<u32>());
+        let mut buf = vec![0u32; word_len];
+        let mut buf_bytes = (buf.len() * std::mem::size_of::<u32>()) as u32;
         let table_ptr = buf.as_mut_ptr() as *mut MIB_IFTABLE;
-        if GetIfTable(Some(table_ptr), &mut size, false) != 0 {
+        if GetIfTable(Some(table_ptr), &mut buf_bytes, false) != 0 {
             return None;
         }
+        let header_bytes = std::mem::size_of::<u32>();
+        let row_bytes = std::mem::size_of::<MIB_IFROW>();
+        let avail_bytes = (buf.len() * std::mem::size_of::<u32>()).saturating_sub(header_bytes);
+        let max_rows = avail_bytes / row_bytes;
+
         let table = &*table_ptr;
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        let count = (table.dwNumEntries as usize).min(max_rows);
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
         for r in rows {
             // IF_TYPE_ETHERNET_CSMACD == 6, IF_OPER_STATUS_OPERATIONAL == 5 (or CONNECTED == 4)
             if r.dwType == 6 && r.dwOperStatus.0 >= 4 && r.dwSpeed > 0 {

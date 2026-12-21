@@ -43,6 +43,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Instant;
 use windows::core::{w, Interface, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
@@ -102,9 +103,33 @@ const TIMER_POLL: usize = 1;
 const TIMER_ANIM: usize = 2;
 
 static mut GLOBAL_DOCK_PTR: *mut DockApp = std::ptr::null_mut();
-static mut SUPPRESS_NEXT_RBUTTONUP: bool = false;
-static mut WIN_KEY_DOWN: bool = false;
-static mut WIN_COMBO_USED: bool = false;
+static DOCK_BUSY: AtomicBool = AtomicBool::new(false);
+static HOOK_DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
+static HOOK_RADIAL_ENABLED: AtomicBool = AtomicBool::new(false);
+static HOOK_INTERCEPT_WIN: AtomicBool = AtomicBool::new(false);
+static SUPPRESS_NEXT_RBUTTONUP: AtomicBool = AtomicBool::new(false);
+static WIN_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+static WIN_COMBO_USED: AtomicBool = AtomicBool::new(false);
+
+/// RAII re-entrancy guard preventing overlapping `&mut DockApp` borrows across
+/// Win32 modal loops (`TrackPopupMenu`), synchronous messages, and `WinEventHook` callbacks.
+struct BusyGuard(&'static AtomicBool);
+
+impl BusyGuard {
+    #[inline]
+    fn try_enter(flag: &'static AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for BusyGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 const HOTKEY_RESTORE_TASKBAR: i32 = 1;
 const HOTKEY_LAUNCHER: i32 = 2;
 
@@ -483,6 +508,8 @@ impl DockApp {
 
             // Real-time WinEventHooks for zero-lag 60-144Hz active window border tracking
             GLOBAL_DOCK_PTR = &mut *app as *mut DockApp;
+            HOOK_DOCK_HWND.store(hwnd.0 as isize, Ordering::Release);
+            app.sync_hook_flags();
             let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
             let h1 = SetWinEventHook(
                 EVENT_OBJECT_LOCATIONCHANGE,
@@ -1757,6 +1784,7 @@ impl DockApp {
             }
             CMD_TRAY_RELOAD => {
                 self.config = DockConfig::load_or_create();
+                self.sync_hook_flags();
                 self.taskbar_guard
                     .set_hidden(self.config.behavior.hide_native_taskbar);
                 self.bitmap_cache.clear();
@@ -2985,15 +3013,51 @@ fn get_xy_lparam(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
+impl DockApp {
+    fn sync_hook_flags(&self) {
+        HOOK_RADIAL_ENABLED.store(self.config.radial_menu.enabled, Ordering::Relaxed);
+        HOOK_INTERCEPT_WIN.store(
+            self.config.start_menu.use_custom_start && self.config.start_menu.intercept_win_key,
+            Ordering::Relaxed,
+        );
+    }
+
+    fn cleanup_hooks(&mut self) {
+        unsafe {
+            if let Some(mh) = self.mouse_hook.take() {
+                let _ = UnhookWindowsHookEx(mh);
+            }
+            if let Some(kh) = self.kbd_hook.take() {
+                let _ = UnhookWindowsHookEx(kh);
+            }
+            for h in self.win_event_hooks.drain(..) {
+                let _ = UnhookWinEvent(h);
+            }
+            HOOK_DOCK_HWND.store(0, Ordering::Release);
+            GLOBAL_DOCK_PTR = std::ptr::null_mut();
+            if !self.hwnd.0.is_null() {
+                let _ = UnregisterHotKey(self.hwnd, HOTKEY_RESTORE_TASKBAR);
+                let _ = UnregisterHotKey(self.hwnd, HOTKEY_LAUNCHER);
+            }
+        }
+    }
+}
+
+impl Drop for DockApp {
+    fn drop(&mut self) {
+        self.cleanup_hooks();
+    }
+}
+
 unsafe extern "system" fn desktop_mouse_hook(
     code: i32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code >= 0 && !GLOBAL_DOCK_PTR.is_null() {
+    let dock_hwnd_raw = HOOK_DOCK_HWND.load(Ordering::Acquire);
+    if code >= 0 && dock_hwnd_raw != 0 {
         let msg = wparam.0 as u32;
-        if msg == WM_RBUTTONUP && SUPPRESS_NEXT_RBUTTONUP {
-            SUPPRESS_NEXT_RBUTTONUP = false;
+        if msg == WM_RBUTTONUP && SUPPRESS_NEXT_RBUTTONUP.swap(false, Ordering::Relaxed) {
             return LRESULT(1);
         }
         let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
@@ -3001,7 +3065,7 @@ unsafe extern "system" fn desktop_mouse_hook(
         let is_radial_trigger = msg == WM_MBUTTONDOWN && !ctrl_down;
 
         if is_note_trigger || is_radial_trigger {
-            let app = &*GLOBAL_DOCK_PTR;
+            let dock_hwnd = HWND(dock_hwnd_raw as *mut std::ffi::c_void);
             let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             let pt = info.pt;
             let hit_hwnd = WindowFromPoint(pt);
@@ -3016,18 +3080,18 @@ unsafe extern "system" fn desktop_mouse_hook(
                 if on_desktop {
                     if is_note_trigger {
                         if msg == WM_RBUTTONDOWN {
-                            SUPPRESS_NEXT_RBUTTONUP = true;
+                            SUPPRESS_NEXT_RBUTTONUP.store(true, Ordering::Relaxed);
                         }
                         let _ = PostMessageW(
-                            app.hwnd,
+                            dock_hwnd,
                             WM_TOGGLE_NOTE,
                             WPARAM(pt.x as usize),
                             LPARAM(pt.y as isize),
                         );
                         return LRESULT(1);
-                    } else if is_radial_trigger && app.config.radial_menu.enabled {
+                    } else if is_radial_trigger && HOOK_RADIAL_ENABLED.load(Ordering::Relaxed) {
                         let _ = PostMessageW(
-                            app.hwnd,
+                            dock_hwnd,
                             WM_OPEN_RADIAL,
                             WPARAM(pt.x as usize),
                             LPARAM(pt.y as isize),
@@ -3046,9 +3110,10 @@ unsafe extern "system" fn win_key_hook(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code >= 0 && !GLOBAL_DOCK_PTR.is_null() {
-        let app = &*GLOBAL_DOCK_PTR;
-        if app.config.start_menu.use_custom_start && app.config.start_menu.intercept_win_key {
+    let dock_hwnd_raw = HOOK_DOCK_HWND.load(Ordering::Acquire);
+    if code >= 0 && dock_hwnd_raw != 0 {
+        if HOOK_INTERCEPT_WIN.load(Ordering::Relaxed) {
+            let dock_hwnd = HWND(dock_hwnd_raw as *mut std::ffi::c_void);
             let kbd = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
             let injected = (kbd.flags.0 & 0x10) != 0;
             if !injected {
@@ -3057,17 +3122,16 @@ unsafe extern "system" fn win_key_hook(
                 let is_win = vk == VK_LWIN.0 || vk == VK_RWIN.0;
                 if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                     if is_win {
-                        if !WIN_KEY_DOWN {
-                            WIN_KEY_DOWN = true;
-                            WIN_COMBO_USED = false;
+                        if !WIN_KEY_DOWN.load(Ordering::Relaxed) {
+                            WIN_KEY_DOWN.store(true, Ordering::Relaxed);
+                            WIN_COMBO_USED.store(false, Ordering::Relaxed);
                         }
-                    } else if WIN_KEY_DOWN {
-                        WIN_COMBO_USED = true;
+                    } else if WIN_KEY_DOWN.load(Ordering::Relaxed) {
+                        WIN_COMBO_USED.store(true, Ordering::Relaxed);
                     }
                 } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && is_win {
-                    let trigger = WIN_KEY_DOWN && !WIN_COMBO_USED;
-                    WIN_KEY_DOWN = false;
-                    WIN_COMBO_USED = false;
+                    let trigger = WIN_KEY_DOWN.swap(false, Ordering::Relaxed)
+                        && !WIN_COMBO_USED.swap(false, Ordering::Relaxed);
                     if trigger {
                         // Cancel native Windows Start activation cleanly via dummy unassigned VK
                         let dummy = [
@@ -3092,7 +3156,7 @@ unsafe extern "system" fn win_key_hook(
                             },
                         ];
                         let _ = SendInput(&dummy, std::mem::size_of::<INPUT>() as i32);
-                        let _ = PostMessageW(app.hwnd, WM_TOGGLE_START, WPARAM(0), LPARAM(0));
+                        let _ = PostMessageW(dock_hwnd, WM_TOGGLE_START, WPARAM(0), LPARAM(0));
                     }
                 }
             }
@@ -3113,6 +3177,9 @@ unsafe extern "system" fn win_event_proc(
     if GLOBAL_DOCK_PTR.is_null() || hwnd.0.is_null() {
         return;
     }
+    let Some(_guard) = BusyGuard::try_enter(&DOCK_BUSY) else {
+        return;
+    };
     let app = &mut *GLOBAL_DOCK_PTR;
     let border_on = app.config.appearance.active_window_border;
     let dimmer_on = app.config.appearance.focus_dimmer_enabled;
@@ -3171,6 +3238,9 @@ unsafe extern "system" fn dock_wnd_proc(
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
+    let Some(_guard) = BusyGuard::try_enter(&DOCK_BUSY) else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
     let app = &mut *ptr;
 
     match msg {
@@ -3634,6 +3704,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 new_cfg.music_card.detached =
                     new_cfg.music_card.position == MusicPosition::Floating;
                 app.config = new_cfg;
+                app.sync_hook_flags();
                 app.taskbar_guard
                     .set_hidden(app.config.behavior.hide_native_taskbar);
 
@@ -3808,22 +3879,29 @@ unsafe extern "system" fn dock_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            if let Some(mh) = app.mouse_hook.take() {
-                let _ = UnhookWindowsHookEx(mh);
-            }
-            if let Some(kh) = app.kbd_hook.take() {
-                let _ = UnhookWindowsHookEx(kh);
-            }
-            for h in app.win_event_hooks.drain(..) {
-                let _ = UnhookWinEvent(h);
-            }
-            GLOBAL_DOCK_PTR = std::ptr::null_mut();
-            let _ = UnregisterHotKey(hwnd, HOTKEY_RESTORE_TASKBAR);
-            let _ = UnregisterHotKey(hwnd, HOTKEY_LAUNCHER);
+            app.cleanup_hooks();
             app.taskbar_guard.set_hidden(false);
             PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_guard_blocks_reentrancy_and_releases_on_drop() {
+        static TEST_BUSY: AtomicBool = AtomicBool::new(false);
+        {
+            let first = BusyGuard::try_enter(&TEST_BUSY);
+            assert!(first.is_some());
+            // Nested re-entrant entry must be blocked while first guard is alive
+            assert!(BusyGuard::try_enter(&TEST_BUSY).is_none());
+        }
+        // Once dropped, entering again succeeds
+        assert!(BusyGuard::try_enter(&TEST_BUSY).is_some());
     }
 }
