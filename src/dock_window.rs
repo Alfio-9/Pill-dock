@@ -9,7 +9,7 @@ use crate::control_center::{
     TOP_CMD_TOGGLE_CALENDAR, TOP_CMD_TOGGLE_CC, TOP_CMD_TOGGLE_MUTE, TOP_CMD_TOGGLE_TIMER,
     TOP_CMD_TOGGLE_WEATHER, TOP_CMD_VOL_DOWN, TOP_CMD_VOL_UP, WM_TOP_ISLAND_CMD,
 };
-use crate::sticky_note::{StickyNoteWindow, WM_NOTE_CHANGED};
+use crate::sticky_note::{StickyNoteWindow, WM_NOTE_CHANGED, WM_TOGGLE_NOTE};
 use crate::timer_popup::TimerPopupWindow;
 use crate::weather_popup::WeatherPopupWindow;
 use crate::focus_dimmer::FocusDimmer;
@@ -25,6 +25,7 @@ use crate::osd::OsdWindow;
 use crate::preview::PreviewWindow;
 use crate::radial_menu::{RadialMenuWindow, WM_OPEN_RADIAL, WM_RADIAL_CMD};
 use crate::settings::{SettingsWindow, WM_SETTINGS_CHANGED};
+use crate::start_menu::{open_native_windows_start, StartMenuWindow, WM_TOGGLE_START};
 use crate::taskbar::TaskbarGuard;
 use crate::tooltip::TooltipWindow;
 use crate::top_island::TopIslandWindow;
@@ -72,8 +73,10 @@ use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey, MOD_ALT,
-    MOD_CONTROL, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VK_SPACE,
+    GetAsyncKeyState, RegisterHotKey, ReleaseCapture, SendInput, SetCapture, TrackMouseEvent,
+    UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT,
+    MOD_CONTROL, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_RWIN,
+    VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, IShellLinkW, ShellLink, HDROP,
@@ -85,10 +88,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, TrackPopupMenu, UnhookWindowsHookEx,
     WindowFromPoint, CREATESTRUCTW, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GWLP_USERDATA, HHOOK, HWND_TOPMOST,
-    IDC_HAND, MF_SEPARATOR, MF_STRING, MSLLHOOKSTRUCT, OBJID_WINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_DESTROY, WM_DROPFILES, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WM_TIMER,
+    IDC_HAND, KBDLLHOOKSTRUCT, MF_SEPARATOR, MF_STRING, MSLLHOOKSTRUCT, OBJID_WINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DESTROY,
+    WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     WS_VISIBLE,
 };
@@ -97,6 +102,9 @@ const TIMER_POLL: usize = 1;
 const TIMER_ANIM: usize = 2;
 
 static mut GLOBAL_DOCK_PTR: *mut DockApp = std::ptr::null_mut();
+static mut SUPPRESS_NEXT_RBUTTONUP: bool = false;
+static mut WIN_KEY_DOWN: bool = false;
+static mut WIN_COMBO_USED: bool = false;
 const HOTKEY_RESTORE_TASKBAR: i32 = 1;
 const HOTKEY_LAUNCHER: i32 = 2;
 
@@ -162,11 +170,13 @@ pub struct DockApp {
     weather_popup: Option<Box<WeatherPopupWindow>>,
     timer_popup: Option<Box<TimerPopupWindow>>,
     sticky_note: Option<Box<StickyNoteWindow>>,
+    start_menu: Option<Box<StartMenuWindow>>,
     radial_menu: Option<Box<RadialMenuWindow>>,
     window_border: Option<WindowBorder>,
     focus_dimmer: Option<FocusDimmer>,
     win_event_hooks: Vec<HWINEVENTHOOK>,
     mouse_hook: Option<HHOOK>,
+    kbd_hook: Option<HHOOK>,
     media: MediaController,
     media_state: Option<MediaState>,
     audio_viz: AudioVisualizer,
@@ -175,6 +185,12 @@ pub struct DockApp {
 
     items: Vec<DockItem>,
     slots: Vec<ItemSlot>,
+    start_btn_rect: Option<D2D_RECT_F>,
+    start_div_x: Option<f32>,
+    hovered_start: bool,
+    start_hover_anim: f32,
+    start_mag_scale: f32,
+    start_mag_tilt: f32,
     divider_x: Option<f32>,
     music_layout: Option<MusicLayout>,
 
@@ -289,11 +305,13 @@ impl DockApp {
             weather_popup: None,
             timer_popup: None,
             sticky_note: None,
+            start_menu: None,
             radial_menu: None,
             window_border: None,
             focus_dimmer: None,
             win_event_hooks: Vec::new(),
             mouse_hook: None,
+            kbd_hook: None,
             media,
             media_state: None,
             audio_viz,
@@ -301,6 +319,12 @@ impl DockApp {
             tray: None,
             items: Vec::new(),
             slots: Vec::new(),
+            start_btn_rect: None,
+            start_div_x: None,
+            hovered_start: false,
+            start_hover_anim: 0.0,
+            start_mag_scale: 1.0,
+            start_mag_tilt: 0.0,
             divider_x: None,
             music_layout: None,
             monitor_rect,
@@ -423,6 +447,7 @@ impl DockApp {
                 app.config.sticky_note.clone(),
             )
             .ok();
+            app.start_menu = StartMenuWindow::new(hinstance, shared_rt.clone(), &dwrite).ok();
             app.radial_menu = RadialMenuWindow::new(
                 hinstance,
                 hwnd,
@@ -494,9 +519,31 @@ impl DockApp {
             if let Ok(mh) = SetWindowsHookExW(WH_MOUSE_LL, Some(desktop_mouse_hook), hinstance, 0) {
                 app.mouse_hook = Some(mh);
             }
+            if let Ok(kh) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_key_hook), hinstance, 0) {
+                app.kbd_hook = Some(kh);
+            }
         }
 
         Ok(app)
+    }
+
+    fn toggle_start_menu(&mut self) {
+        self.monitor_rect = primary_monitor_rect();
+        if self.config.start_menu.use_custom_start {
+            let dock_top_y = self.monitor_rect.bottom
+                - self.pill_height
+                - self.config.appearance.bottom_margin
+                - 14;
+            let cfg = self.config.start_menu.clone();
+            let accent = self.config.appearance.accent_color;
+            let pinned = self.config.pinned.clone();
+            let mon = self.monitor_rect;
+            if let Some(sm) = &mut self.start_menu {
+                sm.toggle(&cfg, accent, &pinned, dock_top_y, mon);
+            }
+        } else {
+            open_native_windows_start();
+        }
     }
 
     fn is_inline_music_playing(&self) -> bool {
@@ -547,6 +594,9 @@ impl DockApp {
         }
         if let Some(sn) = &self.sticky_note {
             v.push(sn.hwnd);
+        }
+        if let Some(sm) = &self.start_menu {
+            v.push(sm.hwnd);
         }
         if let Some(rm) = &self.radial_menu {
             v.push(rm.hwnd);
@@ -648,6 +698,8 @@ impl DockApp {
 
     fn compute_layout(&mut self) {
         self.slots.clear();
+        self.start_btn_rect = None;
+        self.start_div_x = None;
         self.divider_x = None;
         self.music_layout = None;
 
@@ -730,6 +782,25 @@ impl DockApp {
         let has_unpinned = self.items.iter().any(|i| !i.pinned);
         let mut x = HORIZONTAL_PADDING;
         let mut divider_inserted = false;
+
+        if self.config.start_menu.show_dock_button {
+            let btn_w = item_w.clamp(38.0, 52.0);
+            let sms = if self.config.appearance.magnification_enabled {
+                self.start_mag_scale
+            } else {
+                1.0
+            };
+            let dyn_w = btn_w + (sms - 1.0).max(0.0) * btn_w * 0.58;
+            self.start_btn_rect = Some(D2D_RECT_F {
+                left: x,
+                top: 4.0,
+                right: x + dyn_w,
+                bottom: ph - 4.0,
+            });
+            x += dyn_w;
+            self.start_div_x = Some(x + DIVIDER_SLOT_WIDTH * 0.5);
+            x += DIVIDER_SLOT_WIDTH;
+        }
 
         if music_on_left {
             let start_x = x;
@@ -926,6 +997,64 @@ impl DockApp {
         let mag_radius = self.config.appearance.item_width * 2.15;
         let mut mag_changed = false;
 
+        // 2a. Start button smooth hover + magnification wave + tilt
+        if let Some(sr) = self.start_btn_rect {
+            let target_h = if self.hovered_start && !self.is_dragging { 1.0 } else { 0.0 };
+            let dh = target_h - self.start_hover_anim;
+            if dh.abs() > 0.01 {
+                self.start_hover_anim += dh * 0.30;
+                active = true;
+                needs_redraw = true;
+            } else if (self.start_hover_anim - target_h).abs() > 0.0 {
+                self.start_hover_anim = target_h;
+                needs_redraw = true;
+            }
+
+            let scx = (sr.left + sr.right) * 0.5;
+            let (target_sc, target_tl) = if mag_enabled {
+                if let Some(mx) = self.mouse_x_in_pill {
+                    let dist = (scx - mx).abs();
+                    if dist < mag_radius {
+                        let t = dist / mag_radius;
+                        let wave = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+                        let sc = 1.0 + (mag_max - 1.0) * wave;
+                        let rel = ((scx - mx) / (self.config.appearance.item_width * 1.45)).clamp(-1.0, 1.0);
+                        let tilt_mult = self.config.appearance.magnification_tilt.clamp(0.0, 2.0);
+                        let tilt = rel * (sc - 1.0) * 16.0 * tilt_mult;
+                        (sc, tilt)
+                    } else {
+                        (1.0, 0.0)
+                    }
+                } else {
+                    (1.0, 0.0)
+                }
+            } else {
+                (1.0, 0.0)
+            };
+
+            let ds = target_sc - self.start_mag_scale;
+            if ds.abs() > 0.004 {
+                self.start_mag_scale += ds * 0.28;
+                active = true;
+                needs_redraw = true;
+                mag_changed = true;
+            } else if (self.start_mag_scale - target_sc).abs() > 0.0 {
+                self.start_mag_scale = target_sc;
+                needs_redraw = true;
+                mag_changed = true;
+            }
+
+            let dt = target_tl - self.start_mag_tilt;
+            if dt.abs() > 0.05 {
+                self.start_mag_tilt += dt * 0.26;
+                active = true;
+                needs_redraw = true;
+            } else if (self.start_mag_tilt - target_tl).abs() > 0.0 {
+                self.start_mag_tilt = target_tl;
+                needs_redraw = true;
+            }
+        }
+
         for (i, slot) in self.slots.iter().enumerate() {
             // Hover pill opacity
             if let Some(val) = self.hover_anim.get_mut(i) {
@@ -956,7 +1085,8 @@ impl DockApp {
                         let sc = 1.0 + (mag_max - 1.0) * wave;
                         // Subtle playful outward tilt as the wave pushes neighbor icons
                         let rel = ((cx - mx) / (self.config.appearance.item_width * 1.45)).clamp(-1.0, 1.0);
-                        let tilt = rel * (sc - 1.0) * 16.0;
+                        let tilt_mult = self.config.appearance.magnification_tilt.clamp(0.0, 2.0);
+                        let tilt = rel * (sc - 1.0) * 16.0 * tilt_mult;
                         (sc, tilt)
                     } else {
                         (1.0, 0.0)
@@ -1234,6 +1364,16 @@ impl DockApp {
             self.ensure_anim_timer();
         }
 
+        // Check Windows Start button hover
+        let start_hit = self
+            .start_btn_rect
+            .map(|r| fx >= r.left && fx <= r.right && fy >= r.top && fy <= r.bottom)
+            .unwrap_or(false);
+        if start_hit != self.hovered_start {
+            self.hovered_start = start_hit;
+            self.ensure_anim_timer();
+        }
+
         // Check media buttons hover
         let media_hit = self.hit_test_media(x, y);
         if media_hit != self.hovered_media_btn {
@@ -1337,6 +1477,18 @@ impl DockApp {
             if was_dragging {
                 let _ = self.config.save();
                 self.render();
+                return;
+            }
+        }
+
+        // Windows Start button click
+        if let Some(sr) = self.start_btn_rect {
+            let fx = client_x_to_pill_x(x, self.pill_origin_x_in_surface());
+            let fy = (y - TOP_PAD) as f32;
+            if fx >= sr.left && fx <= sr.right && fy >= sr.top && fy <= sr.bottom {
+                self.tooltip.hide();
+                self.preview.hide();
+                self.toggle_start_menu();
                 return;
             }
         }
@@ -1859,7 +2011,7 @@ impl DockApp {
                 }
             }
 
-            // 3. Vertical hairline divider between pinned & running-only apps
+            // 3. Vertical hairline dividers (Start button + pinned/running)
             let div_brush = rt.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
                     r: 1.0,
@@ -1869,6 +2021,149 @@ impl DockApp {
                 },
                 None,
             );
+            if let (Some(sdiv), Ok(b)) = (self.start_div_x, &div_brush) {
+                rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: ox + sdiv,
+                        y: oy + ph * 0.24,
+                    },
+                    D2D_POINT_2F {
+                        x: ox + sdiv,
+                        y: oy + ph * 0.76,
+                    },
+                    b,
+                    1.0,
+                    None,
+                );
+            }
+            if let Some(sr) = self.start_btn_rect {
+                let scx = ox + (sr.left + sr.right) * 0.5;
+                let base_cy = oy + ph * 0.48;
+                if self.start_hover_anim > 0.01 {
+                    if let Ok(hb) = rt.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 0.13 * self.start_hover_anim,
+                        },
+                        None,
+                    ) {
+                        let pill_h = ph - 12.0;
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: ox + sr.left + 3.0,
+                                    top: oy + (ph - pill_h) * 0.5,
+                                    right: ox + sr.right - 3.0,
+                                    bottom: oy + (ph + pill_h) * 0.5,
+                                },
+                                radiusX: pill_h * 0.5,
+                                radiusY: pill_h * 0.5,
+                            },
+                            &hb,
+                        );
+                    }
+                }
+                // Authentic Windows 11 Fluent diagonal blue gradient Start icon with wave scale, lift & tilt
+                let eff_scale = if self.config.appearance.magnification_enabled {
+                    self.start_mag_scale
+                } else {
+                    1.0 + 0.08 * self.start_hover_anim
+                };
+                let base_sz = (self.config.appearance.icon_size * 0.78).clamp(21.0, 30.0);
+                let total_sz = base_sz * eff_scale;
+                let lift = (eff_scale - 1.0).max(0.0) * base_sz * 0.48;
+                let scy = base_cy - lift;
+                let gap = (total_sz * 0.068).clamp(1.4, 2.4);
+                let pane = (total_sz - gap) * 0.5;
+                let half = total_sz * 0.5;
+                let boost: f32 = 0.08 * self.start_hover_anim;
+                let win_stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: D2D1_COLOR_F {
+                            r: (0.40 + boost).min(1.0),
+                            g: (0.84 + boost).min(1.0),
+                            b: 1.0,
+                            a: 1.0,
+                        },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.52,
+                        color: D2D1_COLOR_F {
+                            r: (0.14 + boost).min(1.0),
+                            g: (0.64 + boost).min(1.0),
+                            b: 0.96,
+                            a: 1.0,
+                        },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: D2D1_COLOR_F {
+                            r: (0.0 + boost * 0.6).min(1.0),
+                            g: (0.45 + boost).min(1.0),
+                            b: (0.84 + boost * 0.5).min(1.0),
+                            a: 1.0,
+                        },
+                    },
+                ];
+                if let Ok(sc) = rt.CreateGradientStopCollection(
+                    &win_stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                ) {
+                    let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: D2D_POINT_2F {
+                            x: scx - half,
+                            y: scy - half,
+                        },
+                        endPoint: D2D_POINT_2F {
+                            x: scx + half,
+                            y: scy + half,
+                        },
+                    };
+                    if let Ok(wb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
+                        let tilted = self.start_mag_tilt.abs() > 0.08;
+                        if tilted {
+                            let rad = self.start_mag_tilt.to_radians();
+                            let (sin_a, cos_a) = rad.sin_cos();
+                            let rot = Matrix3x2 {
+                                M11: cos_a,
+                                M12: sin_a,
+                                M21: -sin_a,
+                                M22: cos_a,
+                                M31: scx - scx * cos_a + scy * sin_a,
+                                M32: scy - scx * sin_a - scy * cos_a,
+                            };
+                            rt.SetTransform(&rot);
+                        }
+                        for (dx, dy) in [
+                            (-half, -half),
+                            (gap * 0.5, -half),
+                            (-half, gap * 0.5),
+                            (gap * 0.5, gap * 0.5),
+                        ] {
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: scx + dx,
+                                        top: scy + dy,
+                                        right: scx + dx + pane,
+                                        bottom: scy + dy + pane,
+                                    },
+                                    radiusX: 1.1 * eff_scale.min(1.3),
+                                    radiusY: 1.1 * eff_scale.min(1.3),
+                                },
+                                &wb,
+                            );
+                        }
+                        if tilted {
+                            rt.SetTransform(&Matrix3x2::identity());
+                        }
+                    }
+                }
+            }
             if let (Some(div_x), Ok(b)) = (self.divider_x, &div_brush) {
                 rt.DrawLine(
                     D2D_POINT_2F {
@@ -2695,9 +2990,18 @@ unsafe extern "system" fn desktop_mouse_hook(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code >= 0 && wparam.0 as u32 == WM_MBUTTONDOWN && !GLOBAL_DOCK_PTR.is_null() {
-        let app = &*GLOBAL_DOCK_PTR;
-        if app.config.radial_menu.enabled {
+    if code >= 0 && !GLOBAL_DOCK_PTR.is_null() {
+        let msg = wparam.0 as u32;
+        if msg == WM_RBUTTONUP && SUPPRESS_NEXT_RBUTTONUP {
+            SUPPRESS_NEXT_RBUTTONUP = false;
+            return LRESULT(1);
+        }
+        let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+        let is_note_trigger = (msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) && ctrl_down;
+        let is_radial_trigger = msg == WM_MBUTTONDOWN && !ctrl_down;
+
+        if is_note_trigger || is_radial_trigger {
+            let app = &*GLOBAL_DOCK_PTR;
             let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             let pt = info.pt;
             let hit_hwnd = WindowFromPoint(pt);
@@ -2705,17 +3009,91 @@ unsafe extern "system" fn desktop_mouse_hook(
                 let mut buf = [0u16; 64];
                 let len = GetClassNameW(hit_hwnd, &mut buf);
                 let cls = String::from_utf16_lossy(&buf[..len as usize]);
-                if matches!(
+                let on_desktop = matches!(
                     cls.as_str(),
                     "SysListView32" | "SHELLDLL_DefView" | "Progman" | "WorkerW"
-                ) {
-                    let _ = PostMessageW(
-                        app.hwnd,
-                        WM_OPEN_RADIAL,
-                        WPARAM(pt.x as usize),
-                        LPARAM(pt.y as isize),
-                    );
-                    return LRESULT(1);
+                );
+                if on_desktop {
+                    if is_note_trigger {
+                        if msg == WM_RBUTTONDOWN {
+                            SUPPRESS_NEXT_RBUTTONUP = true;
+                        }
+                        let _ = PostMessageW(
+                            app.hwnd,
+                            WM_TOGGLE_NOTE,
+                            WPARAM(pt.x as usize),
+                            LPARAM(pt.y as isize),
+                        );
+                        return LRESULT(1);
+                    } else if is_radial_trigger && app.config.radial_menu.enabled {
+                        let _ = PostMessageW(
+                            app.hwnd,
+                            WM_OPEN_RADIAL,
+                            WPARAM(pt.x as usize),
+                            LPARAM(pt.y as isize),
+                        );
+                        return LRESULT(1);
+                    }
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+unsafe extern "system" fn win_key_hook(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 && !GLOBAL_DOCK_PTR.is_null() {
+        let app = &*GLOBAL_DOCK_PTR;
+        if app.config.start_menu.use_custom_start && app.config.start_menu.intercept_win_key {
+            let kbd = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            let injected = (kbd.flags.0 & 0x10) != 0;
+            if !injected {
+                let msg = wparam.0 as u32;
+                let vk = kbd.vkCode as u16;
+                let is_win = vk == VK_LWIN.0 || vk == VK_RWIN.0;
+                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                    if is_win {
+                        if !WIN_KEY_DOWN {
+                            WIN_KEY_DOWN = true;
+                            WIN_COMBO_USED = false;
+                        }
+                    } else if WIN_KEY_DOWN {
+                        WIN_COMBO_USED = true;
+                    }
+                } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && is_win {
+                    let trigger = WIN_KEY_DOWN && !WIN_COMBO_USED;
+                    WIN_KEY_DOWN = false;
+                    WIN_COMBO_USED = false;
+                    if trigger {
+                        // Cancel native Windows Start activation cleanly via dummy unassigned VK
+                        let dummy = [
+                            INPUT {
+                                r#type: INPUT_KEYBOARD,
+                                Anonymous: INPUT_0 {
+                                    ki: KEYBDINPUT {
+                                        wVk: VIRTUAL_KEY(0xFF),
+                                        ..Default::default()
+                                    },
+                                },
+                            },
+                            INPUT {
+                                r#type: INPUT_KEYBOARD,
+                                Anonymous: INPUT_0 {
+                                    ki: KEYBDINPUT {
+                                        wVk: VIRTUAL_KEY(0xFF),
+                                        dwFlags: KEYEVENTF_KEYUP,
+                                        ..Default::default()
+                                    },
+                                },
+                            },
+                        ];
+                        let _ = SendInput(&dummy, std::mem::size_of::<INPUT>() as i32);
+                        let _ = PostMessageW(app.hwnd, WM_TOGGLE_START, WPARAM(0), LPARAM(0));
+                    }
                 }
             }
         }
@@ -3022,6 +3400,43 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TOGGLE_NOTE => {
+            app.monitor_rect = primary_monitor_rect();
+            let ignore = app.ignore_hwnds();
+            if !(app.config.behavior.hide_on_fullscreen
+                && is_game_active(&ignore, app.monitor_rect))
+            {
+                let cx = wparam.0 as i32;
+                let cy = lparam.0 as i32;
+                app.config.sticky_note.enabled = !app.config.sticky_note.enabled;
+                if app.config.sticky_note.enabled && !app.config.sticky_note.locked {
+                    let w = app.config.sticky_note.width.clamp(210, 440);
+                    let h = app.config.sticky_note.height.clamp(150, 440);
+                    app.config.sticky_note.x = (cx - w / 2).clamp(
+                        app.monitor_rect.left + 12,
+                        app.monitor_rect.right - w - 12,
+                    );
+                    app.config.sticky_note.y = (cy - 18).clamp(
+                        app.monitor_rect.top + 12,
+                        app.monitor_rect.bottom - h - 12,
+                    );
+                }
+                let _ = app.config.save();
+                let accent = app.config.appearance.accent_color;
+                if let Some(sn) = &mut app.sticky_note {
+                    sn.sync(
+                        &app.config.sticky_note,
+                        accent,
+                        app.config.top_island.bg_style,
+                        app.config.top_island.bg_style_end,
+                        app.config.behavior.hide_on_fullscreen,
+                        &ignore,
+                        app.monitor_rect,
+                    );
+                }
+            }
+            LRESULT(0)
+        }
         WM_TOP_ISLAND_CMD => {
             app.monitor_rect = primary_monitor_rect();
             match wparam.0 {
@@ -3293,6 +3708,16 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TOGGLE_START => {
+            app.monitor_rect = primary_monitor_rect();
+            let ignore = app.ignore_hwnds();
+            if !(app.config.behavior.hide_on_fullscreen
+                && is_game_active(&ignore, app.monitor_rect))
+            {
+                app.toggle_start_menu();
+            }
+            LRESULT(0)
+        }
         WM_OPEN_RADIAL => {
             app.monitor_rect = primary_monitor_rect();
             let ignore = app.ignore_hwnds();
@@ -3385,6 +3810,9 @@ unsafe extern "system" fn dock_wnd_proc(
         WM_DESTROY => {
             if let Some(mh) = app.mouse_hook.take() {
                 let _ = UnhookWindowsHookEx(mh);
+            }
+            if let Some(kh) = app.kbd_hook.take() {
+                let _ = UnhookWindowsHookEx(kh);
             }
             for h in app.win_event_hooks.drain(..) {
                 let _ = UnhookWinEvent(h);

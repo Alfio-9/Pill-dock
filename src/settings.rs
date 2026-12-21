@@ -52,6 +52,7 @@ const VIEWPORT_H: f32 = CONTENT_BOT_OFF - CONTENT_TOP_OFF;
 enum SettingsTab {
     Dock,
     Pillola,
+    Start,
     Radiale,
     Effetti,
     Sistema,
@@ -69,6 +70,7 @@ enum SliderId {
     TopHeight,
     TopOpacity,
     MagScale,
+    MagTilt,
     AudioVizIntensity,
     BorderThickness,
     BorderGlow,
@@ -77,6 +79,9 @@ enum SliderId {
     NoteHeight,
     NoteFont,
     NoteOpacity,
+    StartWidth,
+    StartHeight,
+    StartOpacity,
 }
 
 pub struct SettingsWindow {
@@ -106,6 +111,7 @@ pub struct SettingsWindow {
     hover_close: bool,
     dock_bg_edit_right: bool,
     top_bg_edit_right: bool,
+    start_bg_edit_right: bool,
 }
 
 impl SettingsWindow {
@@ -170,6 +176,7 @@ impl SettingsWindow {
             hover_close: false,
             dock_bg_edit_right: false,
             top_bg_edit_right: false,
+            start_bg_edit_right: false,
         });
 
         unsafe {
@@ -248,8 +255,9 @@ impl SettingsWindow {
         match tab {
             SettingsTab::Dock => 1056.0,
             SettingsTab::Pillola => 1246.0,
+            SettingsTab::Start => 880.0,
             SettingsTab::Radiale => 520.0,
-            SettingsTab::Effetti => 1790.0,
+            SettingsTab::Effetti => 1840.0,
             SettingsTab::Sistema => 320.0,
         }
     }
@@ -277,7 +285,7 @@ impl SettingsWindow {
         let ox = SHADOW_PAD as f32 + 18.0;
         let oy = SHADOW_PAD as f32 + 56.0;
         let total = PANEL_W as f32 - 36.0;
-        let w = (total - 16.0) / 5.0;
+        let w = (total - 20.0) / 6.0;
         let x = ox + (idx as f32) * (w + 4.0);
         D2D_RECT_F {
             left: x,
@@ -353,14 +361,19 @@ impl SettingsWindow {
                 SliderId::TopOpacity => 982.0,
                 // Tab: Effetti
                 SliderId::MagScale => 552.0,
-                SliderId::AudioVizIntensity => 602.0,
-                SliderId::BorderThickness => 804.0,
-                SliderId::BorderGlow => 854.0,
-                SliderId::FocusDimmerOpacity => 994.0,
-                SliderId::NoteWidth => 1574.0,
-                SliderId::NoteHeight => 1624.0,
-                SliderId::NoteFont => 1674.0,
-                SliderId::NoteOpacity => 1724.0,
+                SliderId::MagTilt => 602.0,
+                SliderId::AudioVizIntensity => 652.0,
+                SliderId::BorderThickness => 854.0,
+                SliderId::BorderGlow => 904.0,
+                SliderId::FocusDimmerOpacity => 1044.0,
+                SliderId::NoteWidth => 1624.0,
+                SliderId::NoteHeight => 1674.0,
+                SliderId::NoteFont => 1724.0,
+                SliderId::NoteOpacity => 1774.0,
+                // Tab: Start
+                SliderId::StartWidth => 226.0,
+                SliderId::StartHeight => 276.0,
+                SliderId::StartOpacity => 326.0,
             };
         D2D_RECT_F {
             left: ox + 32.0,
@@ -389,10 +402,10 @@ impl SettingsWindow {
         let ox = SHADOW_PAD as f32 + 28.0;
         let base_y = SHADOW_PAD as f32 + CONTENT_TOP_OFF;
         let total = PANEL_W as f32 - 60.0;
-        let w = (total - 24.0) / 5.0;
-        let row = idx / 5;
-        let col = idx % 5;
-        let x = ox + (col as f32) * (w + 6.0);
+        let w = (total - 25.0) / 6.0;
+        let row = idx / 6;
+        let col = idx % 6;
+        let x = ox + (col as f32) * (w + 5.0);
         let y = base_y + y_off + (row as f32) * 64.0;
         D2D_RECT_F {
             left: x,
@@ -415,7 +428,7 @@ impl SettingsWindow {
 
     fn swatch_rect(idx: usize) -> D2D_RECT_F {
         let ox = SHADOW_PAD as f32 + 28.0;
-        let base_y = SHADOW_PAD as f32 + CONTENT_TOP_OFF + 1094.0;
+        let base_y = SHADOW_PAD as f32 + CONTENT_TOP_OFF + 1144.0;
         let total = PANEL_W as f32 - 60.0;
         let w = (total - 25.0) / 6.0;
         let x = ox + (idx as f32) * (w + 5.0);
@@ -510,6 +523,14 @@ impl SettingsWindow {
                 format!("{:.2}x", self.config.appearance.magnification_scale),
                 ((self.config.appearance.magnification_scale - 1.0) / 0.70).clamp(0.0, 1.0),
             ),
+            SliderId::MagTilt => (
+                "Inclinazione icone",
+                format!(
+                    "{}%",
+                    (self.config.appearance.magnification_tilt * 100.0).round() as i32
+                ),
+                (self.config.appearance.magnification_tilt / 2.0).clamp(0.0, 1.0),
+            ),
             SliderId::AudioVizIntensity => (
                 "Intensità Ferrofluid",
                 format!(
@@ -559,6 +580,24 @@ impl SettingsWindow {
                 format!("{}%", (self.config.sticky_note.opacity * 100.0).round() as i32),
                 ((self.config.sticky_note.opacity - 0.55) / 0.41).clamp(0.0, 1.0),
             ),
+            SliderId::StartWidth => (
+                "Larghezza",
+                format!("{} px", self.config.start_menu.width),
+                ((self.config.start_menu.width - 440) as f32 / 280.0).clamp(0.0, 1.0),
+            ),
+            SliderId::StartHeight => (
+                "Altezza",
+                format!("{} px", self.config.start_menu.height),
+                ((self.config.start_menu.height - 440) as f32 / 320.0).clamp(0.0, 1.0),
+            ),
+            SliderId::StartOpacity => (
+                "Opacità",
+                format!(
+                    "{}%",
+                    (self.config.start_menu.bg_opacity * 100.0).round() as i32
+                ),
+                ((self.config.start_menu.bg_opacity - 0.75) / 0.21).clamp(0.0, 1.0),
+            ),
         }
     }
 
@@ -580,6 +619,9 @@ impl SettingsWindow {
             SliderId::TopOpacity => self.config.top_island.bg_opacity = 0.75 + t * 0.21,
             SliderId::MagScale => {
                 self.config.appearance.magnification_scale = 1.0 + (t * 70.0).round() / 100.0
+            }
+            SliderId::MagTilt => {
+                self.config.appearance.magnification_tilt = (t * 20.0).round() / 10.0
             }
             SliderId::AudioVizIntensity => {
                 self.config.appearance.audio_visualizer_intensity =
@@ -603,6 +645,15 @@ impl SettingsWindow {
             }
             SliderId::NoteOpacity => {
                 self.config.sticky_note.opacity = 0.55 + t * 0.41
+            }
+            SliderId::StartWidth => {
+                self.config.start_menu.width = (440.0 + t * 280.0).round() as i32
+            }
+            SliderId::StartHeight => {
+                self.config.start_menu.height = (440.0 + t * 320.0).round() as i32
+            }
+            SliderId::StartOpacity => {
+                self.config.start_menu.bg_opacity = 0.75 + t * 0.21
             }
         }
         self.notify_owner(false);
@@ -632,9 +683,15 @@ impl SettingsWindow {
                 SliderId::HideDelay,
             ],
             SettingsTab::Pillola => vec![SliderId::TopHeight, SliderId::TopOpacity],
+            SettingsTab::Start => vec![
+                SliderId::StartWidth,
+                SliderId::StartHeight,
+                SliderId::StartOpacity,
+            ],
             SettingsTab::Radiale => Vec::new(),
             SettingsTab::Effetti => vec![
                 SliderId::MagScale,
+                SliderId::MagTilt,
                 SliderId::AudioVizIntensity,
                 SliderId::BorderThickness,
                 SliderId::BorderGlow,
@@ -675,9 +732,10 @@ impl SettingsWindow {
         for (i, tab) in [
             (0, SettingsTab::Dock),
             (1, SettingsTab::Pillola),
-            (2, SettingsTab::Radiale),
-            (3, SettingsTab::Effetti),
-            (4, SettingsTab::Sistema),
+            (2, SettingsTab::Start),
+            (3, SettingsTab::Radiale),
+            (4, SettingsTab::Effetti),
+            (5, SettingsTab::Sistema),
         ] {
             if Self::in_rect(Self::tab_rect(i), fx, fy) {
                 self.tab = tab;
@@ -1041,6 +1099,119 @@ impl SettingsWindow {
                     }
                 }
             }
+            SettingsTab::Start => {
+                // Main Start toggles (14, 62, 110)
+                for (i, row_y) in [(0, 14.0), (1, 62.0), (2, 110.0)] {
+                    if hit_toggle(row_y) {
+                        match i {
+                            0 => {
+                                self.config.start_menu.show_dock_button =
+                                    !self.config.start_menu.show_dock_button
+                            }
+                            1 => {
+                                self.config.start_menu.use_custom_start =
+                                    !self.config.start_menu.use_custom_start
+                            }
+                            _ => {
+                                self.config.start_menu.intercept_win_key =
+                                    !self.config.start_menu.intercept_win_key
+                            }
+                        }
+                        self.notify_owner(true);
+                        self.render();
+                        return;
+                    }
+                }
+                // Start gradient mode selector (392: Tinta unita | Sinistra | Destra)
+                for i in 0..3 {
+                    if Self::in_rect(Self::seg_btn_rect(392.0, 3, i), fx, cy) {
+                        match i {
+                            0 => {
+                                self.config.start_menu.bg_style_end = None;
+                                self.start_bg_edit_right = false;
+                            }
+                            1 => {
+                                if self.config.start_menu.bg_style_end.is_none() {
+                                    let def = if self.config.start_menu.bg_style
+                                        == BackgroundStyle::IceBlue
+                                    {
+                                        BackgroundStyle::Midnight
+                                    } else {
+                                        BackgroundStyle::IceBlue
+                                    };
+                                    self.config.start_menu.bg_style_end = Some(def);
+                                }
+                                self.start_bg_edit_right = false;
+                            }
+                            _ => {
+                                if self.config.start_menu.bg_style_end.is_none() {
+                                    let def = if self.config.start_menu.bg_style
+                                        == BackgroundStyle::IceBlue
+                                    {
+                                        BackgroundStyle::Midnight
+                                    } else {
+                                        BackgroundStyle::IceBlue
+                                    };
+                                    self.config.start_menu.bg_style_end = Some(def);
+                                }
+                                self.start_bg_edit_right = true;
+                            }
+                        }
+                        self.notify_owner(true);
+                        self.render();
+                        return;
+                    }
+                }
+                // Start Background styles (436)
+                for (i, &style) in BackgroundStyle::ALL.iter().enumerate() {
+                    if Self::in_rect(Self::bg_style_rect(436.0, i), fx, cy) {
+                        if self.config.start_menu.bg_style_end.is_some() && self.start_bg_edit_right
+                        {
+                            self.config.start_menu.bg_style_end = Some(style);
+                        } else {
+                            self.config.start_menu.bg_style = style;
+                        }
+                        self.notify_owner(true);
+                        self.render();
+                        return;
+                    }
+                }
+                // Pinned columns (614: 4 | 5 | 6)
+                for (i, cols) in [(0, 4usize), (1, 5), (2, 6)] {
+                    if Self::in_rect(Self::seg_btn_rect(614.0, 3, i), fx, cy) {
+                        self.config.start_menu.pinned_cols = cols;
+                        self.notify_owner(true);
+                        self.render();
+                        return;
+                    }
+                }
+                // Layout toggles (664, 712, 760, 808)
+                for (i, row_y) in [(0, 664.0), (1, 712.0), (2, 760.0), (3, 808.0)] {
+                    if hit_toggle(row_y) {
+                        match i {
+                            0 => {
+                                self.config.start_menu.show_search =
+                                    !self.config.start_menu.show_search
+                            }
+                            1 => {
+                                self.config.start_menu.show_pinned =
+                                    !self.config.start_menu.show_pinned
+                            }
+                            2 => {
+                                self.config.start_menu.show_all_apps =
+                                    !self.config.start_menu.show_all_apps
+                            }
+                            _ => {
+                                self.config.start_menu.show_footer =
+                                    !self.config.start_menu.show_footer
+                            }
+                        }
+                        self.notify_owner(true);
+                        self.render();
+                        return;
+                    }
+                }
+            }
             SettingsTab::Radiale => {
                 if hit_toggle(12.0) {
                     self.config.radial_menu.enabled = !self.config.radial_menu.enabled;
@@ -1150,8 +1321,8 @@ impl SettingsWindow {
                         return;
                     }
                 }
-                // Window Border toggles (666, 714)
-                for (i, row_y) in [(0, 666.0), (1, 714.0)] {
+                // Window Border toggles (716, 764)
+                for (i, row_y) in [(0, 716.0), (1, 764.0)] {
                     if hit_toggle(row_y) {
                         if i == 0 {
                             self.config.appearance.active_window_border =
@@ -1165,8 +1336,8 @@ impl SettingsWindow {
                         return;
                     }
                 }
-                // Focus Dimmer toggle (918)
-                if hit_toggle(918.0) {
+                // Focus Dimmer toggle (968)
+                if hit_toggle(968.0) {
                     self.config.appearance.focus_dimmer_enabled =
                         !self.config.appearance.focus_dimmer_enabled;
                     self.notify_owner(true);
@@ -1182,28 +1353,28 @@ impl SettingsWindow {
                         return;
                     }
                 }
-                // Timer sound toggle (1222)
-                if hit_toggle(1222.0) {
+                // Timer sound toggle (1272)
+                if hit_toggle(1272.0) {
                     self.config.top_island.timer_sound = !self.config.top_island.timer_sound;
                     self.notify_owner(true);
                     self.render();
                     return;
                 }
-                // Timer presets (1296)
+                // Timer presets (1346)
                 for (i, presets) in [
                     (0, [5, 15, 25]),
                     (1, [10, 20, 45]),
                     (2, [15, 30, 60]),
                 ] {
-                    if Self::in_rect(Self::seg_btn_rect(1296.0, 3, i), fx, cy) {
+                    if Self::in_rect(Self::seg_btn_rect(1346.0, 3, i), fx, cy) {
                         self.config.top_island.timer_presets = presets;
                         self.notify_owner(true);
                         self.render();
                         return;
                     }
                 }
-                // Sticky Note toggles (1394, 1442, 1490)
-                for (i, row_y) in [(0, 1394.0), (1, 1442.0), (2, 1490.0)] {
+                // Sticky Note toggles (1444, 1492, 1540)
+                for (i, row_y) in [(0, 1444.0), (1, 1492.0), (2, 1540.0)] {
                     if hit_toggle(row_y) {
                         match i {
                             0 => self.config.sticky_note.enabled = !self.config.sticky_note.enabled,
@@ -1614,9 +1785,10 @@ impl SettingsWindow {
             for (i, tab, lbl) in [
                 (0, SettingsTab::Dock, "Dock"),
                 (1, SettingsTab::Pillola, "Pillola"),
-                (2, SettingsTab::Radiale, "Radiale"),
-                (3, SettingsTab::Effetti, "Effetti"),
-                (4, SettingsTab::Sistema, "Sistema"),
+                (2, SettingsTab::Start, "Start"),
+                (3, SettingsTab::Radiale, "Radiale"),
+                (4, SettingsTab::Effetti, "Effetti"),
+                (5, SettingsTab::Sistema, "Sistema"),
             ] {
                 let tr = Self::tab_rect(i);
                 let active = self.tab == tab;
@@ -2166,6 +2338,94 @@ impl SettingsWindow {
                     };
                     draw_bg_picker(1094.0, top_active_swatch);
                 }
+                SettingsTab::Start => {
+                    // Card 1: Generale Start
+                    draw_card(4.0, 160.0);
+                    draw_toggle_row(
+                        false,
+                        14.0,
+                        "Tasto Windows sul Dock",
+                        "",
+                        self.config.start_menu.show_dock_button,
+                    );
+                    draw_toggle_row(
+                        true,
+                        62.0,
+                        "Usa PillStart",
+                        "",
+                        self.config.start_menu.use_custom_start,
+                    );
+                    draw_toggle_row(
+                        true,
+                        110.0,
+                        "Intercetta tasto Win",
+                        "",
+                        self.config.start_menu.intercept_win_key,
+                    );
+
+                    // Card 2: Dimensioni
+                    draw_card(172.0, 346.0);
+                    draw_section("Dimensioni", 179.0);
+
+                    // Card 3: Sfondo
+                    draw_card(358.0, 570.0);
+                    draw_section("Sfondo", 366.0);
+                    let sm_grad = self.config.start_menu.bg_style_end.is_some();
+                    draw_seg_row(
+                        392.0,
+                        &[
+                            ("Tinta unita", !sm_grad),
+                            ("Sinistra (SX)", sm_grad && !self.start_bg_edit_right),
+                            ("Destra (DX)", sm_grad && self.start_bg_edit_right),
+                        ],
+                    );
+                    let sm_swatch = if sm_grad && self.start_bg_edit_right {
+                        self.config
+                            .start_menu
+                            .bg_style_end
+                            .unwrap_or(self.config.start_menu.bg_style)
+                    } else {
+                        self.config.start_menu.bg_style
+                    };
+                    draw_bg_picker(436.0, sm_swatch);
+
+                    // Card 4: Layout
+                    draw_card(582.0, 860.0);
+                    draw_section("Colonne Preferiti", 590.0);
+                    let cols = self.config.start_menu.pinned_cols;
+                    draw_seg_row(
+                        614.0,
+                        &[("4", cols == 4), ("5", cols == 5), ("6", cols == 6)],
+                    );
+                    draw_toggle_row(
+                        false,
+                        664.0,
+                        "Barra di ricerca",
+                        "",
+                        self.config.start_menu.show_search,
+                    );
+                    draw_toggle_row(
+                        true,
+                        712.0,
+                        "Preferiti",
+                        "",
+                        self.config.start_menu.show_pinned,
+                    );
+                    draw_toggle_row(
+                        true,
+                        760.0,
+                        "Tutte le app",
+                        "",
+                        self.config.start_menu.show_all_apps,
+                    );
+                    draw_toggle_row(
+                        true,
+                        808.0,
+                        "Utente & alimentazione",
+                        "",
+                        self.config.start_menu.show_footer,
+                    );
+                }
                 SettingsTab::Radiale => {
                     // Card 1: Enable Radial Menu
                     draw_card(4.0, 68.0);
@@ -2404,7 +2664,7 @@ impl SettingsWindow {
                     );
 
                     // Card 3: Effetti & Moduli
-                    draw_card(306.0, 634.0);
+                    draw_card(306.0, 684.0);
                     draw_toggle_row(
                         false,
                         316.0,
@@ -2435,37 +2695,37 @@ impl SettingsWindow {
                     );
 
                     // Card 4: Bordo finestra
-                    draw_card(646.0, 886.0);
-                    draw_section("Bordo finestra", 653.0);
+                    draw_card(696.0, 936.0);
+                    draw_section("Bordo finestra", 703.0);
                     draw_toggle_row(
                         false,
-                        666.0,
+                        716.0,
                         "Bordo attivo",
                         "",
                         self.config.appearance.active_window_border,
                     );
                     draw_toggle_row(
                         true,
-                        714.0,
+                        764.0,
                         "Gradiente Aurora",
                         "",
                         self.config.appearance.border_aurora,
                     );
 
                     // Card 5: Focus Dimmer
-                    draw_card(898.0, 1026.0);
-                    draw_section("Focus Dimmer", 905.0);
+                    draw_card(948.0, 1076.0);
+                    draw_section("Focus Dimmer", 955.0);
                     draw_toggle_row(
                         false,
-                        918.0,
+                        968.0,
                         "Oscura sfondo",
                         "",
                         self.config.appearance.focus_dimmer_enabled,
                     );
 
                     // Card 6: Colore accento
-                    draw_card(1038.0, 1184.0);
-                    draw_section("Colore accento", 1054.0);
+                    draw_card(1088.0, 1234.0);
+                    draw_section("Colore accento", 1104.0);
                     let names = ["Ghiaccio", "Blu", "Viola", "Smeraldo", "Ambra", "Rosa"];
                     for (i, &color) in AccentColor::ALL.iter().enumerate() {
                         let mut sr = Self::swatch_rect(i);
@@ -2538,19 +2798,19 @@ impl SettingsWindow {
                     }
 
                     // Card 7: Timer
-                    draw_card(1196.0, 1356.0);
-                    draw_section("Timer", 1204.0);
+                    draw_card(1246.0, 1406.0);
+                    draw_section("Timer", 1254.0);
                     draw_toggle_row(
                         false,
-                        1222.0,
+                        1272.0,
                         "Suono fine timer",
                         "",
                         self.config.top_island.timer_sound,
                     );
-                    draw_section("Preset rapidi", 1272.0);
+                    draw_section("Preset rapidi", 1322.0);
                     let tp = self.config.top_island.timer_presets;
                     draw_seg_row(
-                        1296.0,
+                        1346.0,
                         &[
                             ("5 / 15 / 25m", tp == [5, 15, 25]),
                             ("10 / 20 / 45m", tp == [10, 20, 45]),
@@ -2559,25 +2819,25 @@ impl SettingsWindow {
                     );
 
                     // Card 8: Note desktop
-                    draw_card(1368.0, 1766.0);
-                    draw_section("Note desktop", 1376.0);
+                    draw_card(1418.0, 1816.0);
+                    draw_section("Note desktop", 1426.0);
                     draw_toggle_row(
                         false,
-                        1394.0,
+                        1444.0,
                         "Note rapide",
-                        "",
+                        "Ctrl + click destro sul desktop",
                         self.config.sticky_note.enabled,
                     );
                     draw_toggle_row(
                         true,
-                        1442.0,
+                        1492.0,
                         "Sempre in primo piano",
                         "",
                         self.config.sticky_note.always_on_top,
                     );
                     draw_toggle_row(
                         true,
-                        1490.0,
+                        1540.0,
                         "Blocca posizione",
                         "",
                         self.config.sticky_note.locked,

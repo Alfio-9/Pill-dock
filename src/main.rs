@@ -17,6 +17,7 @@ mod osd;
 mod preview;
 mod radial_menu;
 mod settings;
+mod start_menu;
 mod sticky_note;
 mod sys_monitor;
 mod taskbar;

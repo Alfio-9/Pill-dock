@@ -4,8 +4,9 @@ use crate::audio_mixer::{
 use crate::config::{AccentColor, BackgroundStyle};
 use crate::layered::{build_fluid_pill_geometry, trim_working_set, LayeredSurface};
 use crate::net_bt::{
-    list_bluetooth_devices, list_wifi_networks, query_connected_ssid, query_radio_states,
-    set_radio_enabled, wifi_connect, wifi_disconnect, BtDevice, WifiNetwork,
+    list_bluetooth_devices, list_wifi_networks, query_airplane_mode, query_connected_ssid,
+    query_ethernet_status, query_radio_states, set_radio_enabled, wifi_connect, wifi_disconnect,
+    BtDevice, WifiNetwork,
 };
 use crate::windows_tracker::launch_app;
 use std::ffi::OsStr;
@@ -118,6 +119,8 @@ pub struct ControlCenterWindow {
 
     wifi_on: bool,
     bt_on: bool,
+    ethernet_speed: Option<String>,
+    airplane_on: bool,
     connected_ssid: Option<String>,
     wifi_networks: Vec<WifiNetwork>,
     bt_devices: Vec<BtDevice>,
@@ -187,6 +190,8 @@ impl ControlCenterWindow {
             pos_y: 52,
             wifi_on: true,
             bt_on: false,
+            ethernet_speed: None,
+            airplane_on: false,
             connected_ssid: None,
             wifi_networks: Vec::new(),
             bt_devices: Vec::new(),
@@ -357,6 +362,8 @@ impl ControlCenterWindow {
         self.page = ControlPage::Wifi;
         let (w_on, _) = query_radio_states();
         self.wifi_on = w_on;
+        self.ethernet_speed = query_ethernet_status();
+        self.airplane_on = query_airplane_mode();
         if w_on {
             let (ssid, list) = list_wifi_networks();
             self.connected_ssid = ssid;
@@ -597,6 +604,47 @@ impl ControlCenterWindow {
         }
     }
 
+    fn wifi_row_rect(&self, idx: usize) -> D2D_RECT_F {
+        let ox = SHADOW_PAD as f32;
+        let oy = SHADOW_PAD as f32;
+        let has_conn = self.wifi_networks.first().map(|n| n.connected).unwrap_or(false);
+        let (top, h) = if idx == 0 && has_conn {
+            (oy + 114.0, 50.0)
+        } else {
+            let base = if has_conn { oy + 174.0 } else { oy + 116.0 };
+            let rel = if has_conn { idx.saturating_sub(1) } else { idx };
+            (base + (rel as f32) * 40.0, 36.0)
+        };
+        D2D_RECT_F {
+            left: ox + 16.0,
+            top,
+            right: ox + PANEL_W as f32 - 16.0,
+            bottom: top + h,
+        }
+    }
+
+    fn wifi_hotspot_rect() -> D2D_RECT_F {
+        let ox = SHADOW_PAD as f32;
+        let oy = SHADOW_PAD as f32;
+        D2D_RECT_F {
+            left: ox + 16.0,
+            top: oy + 394.0,
+            right: ox + PANEL_W as f32 - 16.0,
+            bottom: oy + 436.0,
+        }
+    }
+
+    fn wifi_airplane_rect() -> D2D_RECT_F {
+        let ox = SHADOW_PAD as f32;
+        let oy = SHADOW_PAD as f32;
+        D2D_RECT_F {
+            left: ox + 16.0,
+            top: oy + 440.0,
+            right: ox + PANEL_W as f32 - 16.0,
+            bottom: oy + 482.0,
+        }
+    }
+
     fn sub_row_rect(idx: usize) -> D2D_RECT_F {
         let ox = SHADOW_PAD as f32;
         let oy = SHADOW_PAD as f32;
@@ -609,6 +657,7 @@ impl ControlCenterWindow {
         }
     }
 
+    #[allow(dead_code)]
     fn sub_row_btn_rect(idx: usize) -> D2D_RECT_F {
         let r = Self::sub_row_rect(idx);
         D2D_RECT_F {
@@ -674,23 +723,35 @@ impl ControlCenterWindow {
                     }
                 }
             }
-            if self.page == ControlPage::Wifi && self.wifi_on {
-                for i in 0..self.wifi_networks.len() {
-                    if Self::in_rect(Self::sub_row_rect(i), fx, fy) {
-                        let net = self.wifi_networks[i].clone();
-                        if net.connected {
-                            wifi_disconnect();
-                            self.connected_ssid = None;
-                            self.wifi_networks[i].connected = false;
-                        } else {
-                            wifi_connect(&net.ssid);
-                            for n in &mut self.wifi_networks {
-                                n.connected = n.ssid == net.ssid;
+            if self.page == ControlPage::Wifi {
+                if Self::in_rect(Self::wifi_hotspot_rect(), fx, fy) {
+                    self.hide();
+                    launch_app("ms-settings:network-mobilehotspot", "");
+                    return;
+                }
+                if Self::in_rect(Self::wifi_airplane_rect(), fx, fy) {
+                    self.hide();
+                    launch_app("ms-settings:network-airplanemode", "");
+                    return;
+                }
+                if self.wifi_on {
+                    for i in 0..self.wifi_networks.len().min(6) {
+                        if Self::in_rect(self.wifi_row_rect(i), fx, fy) {
+                            let net = self.wifi_networks[i].clone();
+                            if net.connected {
+                                wifi_disconnect();
+                                self.connected_ssid = None;
+                                self.wifi_networks[i].connected = false;
+                            } else {
+                                wifi_connect(&net.ssid);
+                                for n in &mut self.wifi_networks {
+                                    n.connected = n.ssid == net.ssid;
+                                }
+                                self.connected_ssid = Some(net.ssid);
                             }
-                            self.connected_ssid = Some(net.ssid);
+                            self.render();
+                            return;
                         }
-                        self.render();
-                        return;
                     }
                 }
             }
@@ -911,9 +972,17 @@ impl ControlCenterWindow {
             };
 
             // 2. Background gradient matching Top Island theme
-            let (c_top, c_mid, c_bot, b_top, b_bot, _, is_horiz) = self
+            let (c_top, c_mid, c_bot, b_top, b_bot, liquid_sheen, is_horiz) = self
                 .bg_style
-                .resolved_gradient(self.bg_style_end, self.bg_opacity.max(0.86));
+                .resolved_gradient(self.bg_style_end, self.bg_opacity.max(0.84));
+            let alpha_boost = if matches!(
+                self.bg_style,
+                BackgroundStyle::LiquidDark | BackgroundStyle::LiquidLight | BackgroundStyle::LiquidGlass
+            ) {
+                0.0
+            } else {
+                0.06
+            };
             let bg_stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
@@ -921,7 +990,7 @@ impl ControlCenterWindow {
                         r: c_top[0],
                         g: c_top[1],
                         b: c_top[2],
-                        a: (c_top[3] + 0.08).min(0.97),
+                        a: (c_top[3] + alpha_boost).min(0.97),
                     },
                 },
                 D2D1_GRADIENT_STOP {
@@ -930,7 +999,7 @@ impl ControlCenterWindow {
                         r: c_mid[0],
                         g: c_mid[1],
                         b: c_mid[2],
-                        a: (c_mid[3] + 0.08).min(0.97),
+                        a: (c_mid[3] + alpha_boost).min(0.97),
                     },
                 },
                 D2D1_GRADIENT_STOP {
@@ -939,7 +1008,7 @@ impl ControlCenterWindow {
                         r: c_bot[0],
                         g: c_bot[1],
                         b: c_bot[2],
-                        a: (c_bot[3] + 0.08).min(0.98),
+                        a: (c_bot[3] + alpha_boost).min(0.98),
                     },
                 },
             ];
@@ -962,6 +1031,55 @@ impl ControlCenterWindow {
                         rt.FillGeometry(fg, &bg, None);
                     } else {
                         rt.FillRoundedRectangle(&panel_rr, &bg);
+                    }
+                }
+            }
+
+            // 2b. Luminous top-edge liquid glass reflection
+            if liquid_sheen {
+                let sheen_stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 0.16,
+                        },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.35,
+                        color: D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 0.03,
+                        },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 0.0,
+                        },
+                    },
+                ];
+                if let Ok(sc) = rt.CreateGradientStopCollection(
+                    &sheen_stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                ) {
+                    let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: D2D_POINT_2F { x: 0.0, y: oy + 1.0 },
+                        endPoint: D2D_POINT_2F {
+                            x: 0.0,
+                            y: oy + ph * 0.38,
+                        },
+                    };
+                    if let Ok(sb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
+                        rt.FillRoundedRectangle(&panel_rr, &sb);
                     }
                 }
             }
@@ -1202,17 +1320,102 @@ impl ControlCenterWindow {
                 }
 
                 if self.page == ControlPage::Wifi {
+                    // 1. Ethernet / Network cable row (matching reference photos 2 & 3)
+                    let eth_r = D2D_RECT_F {
+                        left: ox + 16.0,
+                        top: oy + 64.0,
+                        right: ox + pw - 16.0,
+                        bottom: oy + 104.0,
+                    };
+                    let eth_conn = self.ethernet_speed.is_some();
+                    if eth_conn {
+                        if let Ok(tb) = &tile_bg {
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: eth_r,
+                                    radiusX: 12.0,
+                                    radiusY: 12.0,
+                                },
+                                tb,
+                            );
+                        }
+                    }
+                    // Crisp vector monitor+cable icon
+                    let ex = eth_r.left + 16.0;
+                    let ey = (eth_r.top + eth_r.bottom) * 0.5;
+                    if let Ok(eb) = if eth_conn { &accent_b } else { &muted_b } {
+                        rt.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: ex - 7.0,
+                                    top: ey - 6.0,
+                                    right: ex + 5.0,
+                                    bottom: ey + 3.0,
+                                },
+                                radiusX: 1.5,
+                                radiusY: 1.5,
+                            },
+                            eb,
+                            1.4,
+                            None,
+                        );
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: ex - 1.0, y: ey + 3.0 },
+                            D2D_POINT_2F { x: ex - 1.0, y: ey + 6.5 },
+                            eb,
+                            1.4,
+                            None,
+                        );
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: ex - 4.5, y: ey + 6.5 },
+                            D2D_POINT_2F { x: ex + 2.5, y: ey + 6.5 },
+                            eb,
+                            1.4,
+                            None,
+                        );
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: ex + 8.0, y: ey - 5.0 },
+                            D2D_POINT_2F { x: ex + 8.0, y: ey + 5.0 },
+                            eb,
+                            1.4,
+                            None,
+                        );
+                    }
+                    let eth_lbl = if let Some(spd) = &self.ethernet_speed {
+                        format!("Cavo di rete · Connesso · {}", spd)
+                    } else {
+                        "Cavo di rete · Non connesso".to_string()
+                    };
+                    if let Ok(tb) = if eth_conn { &white_b } else { &muted_b } {
+                        let ew: Vec<u16> = OsStr::new(&eth_lbl).encode_wide().collect();
+                        rt.DrawText(
+                            &ew,
+                            &self.sub_fmt,
+                            &D2D_RECT_F {
+                                left: eth_r.left + 38.0,
+                                top: eth_r.top,
+                                right: eth_r.right - 12.0,
+                                bottom: eth_r.bottom,
+                            },
+                            tb,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+
+                    // 2. Connected Wi-Fi pill card + clean flat nearby networks list
                     if !self.wifi_on {
                         if let Ok(mb) = &muted_b {
-                            let msg: Vec<u16> = OsStr::new("Wi-Fi disattivato").encode_wide().collect();
+                            let msg: Vec<u16> =
+                                OsStr::new("Wi-Fi disattivato").encode_wide().collect();
                             rt.DrawText(
                                 &msg,
                                 &self.center_fmt,
                                 &D2D_RECT_F {
                                     left: ox + 20.0,
-                                    top: oy + 140.0,
+                                    top: oy + 200.0,
                                     right: ox + pw - 20.0,
-                                    bottom: oy + 180.0,
+                                    bottom: oy + 240.0,
                                 },
                                 mb,
                                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -1221,15 +1424,16 @@ impl ControlCenterWindow {
                         }
                     } else if self.wifi_networks.is_empty() {
                         if let Ok(mb) = &muted_b {
-                            let msg: Vec<u16> = OsStr::new("Nessuna rete trovata").encode_wide().collect();
+                            let msg: Vec<u16> =
+                                OsStr::new("Nessuna rete trovata").encode_wide().collect();
                             rt.DrawText(
                                 &msg,
                                 &self.center_fmt,
                                 &D2D_RECT_F {
                                     left: ox + 20.0,
-                                    top: oy + 140.0,
+                                    top: oy + 200.0,
                                     right: ox + pw - 20.0,
-                                    bottom: oy + 180.0,
+                                    bottom: oy + 240.0,
                                 },
                                 mb,
                                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -1237,33 +1441,51 @@ impl ControlCenterWindow {
                             );
                         }
                     } else {
-                        for (i, net) in self.wifi_networks.iter().enumerate() {
-                            let rr_rect = Self::sub_row_rect(i);
-                            let rr = D2D1_ROUNDED_RECT {
-                                rect: rr_rect,
-                                radiusX: 14.0,
-                                radiusY: 14.0,
-                            };
-                            if let Ok(tb) = &tile_bg {
-                                rt.FillRoundedRectangle(&rr, tb);
-                            }
-                            if net.connected {
-                                if let Ok(ab) = &accent_b {
-                                    rt.DrawRoundedRectangle(&rr, ab, 1.1, None);
+                        let has_conn = self
+                            .wifi_networks
+                            .first()
+                            .map(|n| n.connected)
+                            .unwrap_or(false);
+                        for (i, net) in self.wifi_networks.iter().take(6).enumerate() {
+                            let rr_rect = {
+                                let (top, h) = if i == 0 && has_conn {
+                                    (oy + 114.0, 50.0)
+                                } else {
+                                    let base = if has_conn { oy + 174.0 } else { oy + 116.0 };
+                                    let rel = if has_conn { i.saturating_sub(1) } else { i };
+                                    (base + (rel as f32) * 40.0, 36.0)
+                                };
+                                D2D_RECT_F {
+                                    left: ox + 16.0,
+                                    top,
+                                    right: ox + pw - 16.0,
+                                    bottom: top + h,
                                 }
-                            } else if let Ok(bd) = &tile_border {
-                                rt.DrawRoundedRectangle(&rr, bd, 1.0, None);
+                            };
+
+                            if net.connected {
+                                let rr = D2D1_ROUNDED_RECT {
+                                    rect: rr_rect,
+                                    radiusX: 16.0,
+                                    radiusY: 16.0,
+                                };
+                                if let Ok(tb) = &tile_bg {
+                                    rt.FillRoundedRectangle(&rr, tb);
+                                }
+                                if let Ok(bd) = &tile_border {
+                                    rt.DrawRoundedRectangle(&rr, bd, 1.1, None);
+                                }
                             }
 
-                            // Wi-Fi icon on left of row
-                            let ix = rr_rect.left + 22.0;
+                            // Wi-Fi arcs icon
+                            let ix = rr_rect.left + 16.0;
                             let iy = (rr_rect.top + rr_rect.bottom) * 0.5;
-                            if let Ok(ib) = if net.connected { &accent_b } else { &muted_b } {
+                            if let Ok(ib) = if net.connected { &accent_b } else { &white_b } {
                                 rt.FillEllipse(
                                     &D2D1_ELLIPSE {
                                         point: D2D_POINT_2F { x: ix, y: iy + 4.5 },
-                                        radiusX: 1.8,
-                                        radiusY: 1.8,
+                                        radiusX: 1.7,
+                                        radiusY: 1.7,
                                     },
                                     ib,
                                 );
@@ -1286,15 +1508,24 @@ impl ControlCenterWindow {
                             }
 
                             // SSID name
+                            let text_r = if net.connected {
+                                rr_rect.right - 114.0
+                            } else {
+                                rr_rect.right - 16.0
+                            };
                             if let Ok(wb) = &white_b {
                                 let sw: Vec<u16> = OsStr::new(&net.ssid).encode_wide().collect();
                                 rt.DrawText(
                                     &sw,
-                                    &self.title_fmt,
+                                    if net.connected {
+                                        &self.title_fmt
+                                    } else {
+                                        &self.sub_fmt
+                                    },
                                     &D2D_RECT_F {
-                                        left: rr_rect.left + 42.0,
+                                        left: rr_rect.left + 38.0,
                                         top: rr_rect.top,
-                                        right: rr_rect.right - 110.0,
+                                        right: text_r,
                                         bottom: rr_rect.bottom,
                                     },
                                     wb,
@@ -1303,36 +1534,192 @@ impl ControlCenterWindow {
                                 );
                             }
 
-                            // Connect / Disconnect pill button
-                            let btn_r = Self::sub_row_btn_rect(i);
-                            if let Ok(cb) = &circle_off {
-                                rt.FillRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: btn_r,
-                                        radiusX: 15.0,
-                                        radiusY: 15.0,
-                                    },
-                                    cb,
-                                );
-                            }
-                            if let Ok(wb) = &white_b {
-                                let lbl = if net.connected {
-                                    "Disconnetti"
-                                } else {
-                                    "Connetti"
+                            // Only the connected network gets the sleek `Disconnetti` pill button!
+                            if net.connected {
+                                let btn_r = D2D_RECT_F {
+                                    left: rr_rect.right - 104.0,
+                                    top: rr_rect.top + 9.0,
+                                    right: rr_rect.right - 10.0,
+                                    bottom: rr_rect.bottom - 9.0,
                                 };
-                                let lw: Vec<u16> = OsStr::new(lbl).encode_wide().collect();
-                                rt.DrawText(
-                                    &lw,
-                                    &self.center_fmt,
-                                    &btn_r,
-                                    wb,
-                                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                                    DWRITE_MEASURING_MODE_NATURAL,
-                                );
+                                if let Ok(cb) = &circle_off {
+                                    rt.FillRoundedRectangle(
+                                        &D2D1_ROUNDED_RECT {
+                                            rect: btn_r,
+                                            radiusX: 16.0,
+                                            radiusY: 16.0,
+                                        },
+                                        cb,
+                                    );
+                                }
+                                if let Ok(wb) = &white_b {
+                                    let lw: Vec<u16> =
+                                        OsStr::new("Disconnetti").encode_wide().collect();
+                                    rt.DrawText(
+                                        &lw,
+                                        &self.center_fmt,
+                                        &btn_r,
+                                        wb,
+                                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                        DWRITE_MEASURING_MODE_NATURAL,
+                                    );
+                                }
                             }
                         }
                     }
+
+                    // 3. Bottom quick toggles: Hotspot mobile + Modalità aereo
+                    if let Ok(bd) = &tile_border {
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: ox + 16.0, y: oy + 386.0 },
+                            D2D_POINT_2F { x: ox + pw - 16.0, y: oy + 386.0 },
+                            bd,
+                            1.0,
+                            None,
+                        );
+                    }
+                    let draw_mini_switch = |r: D2D_RECT_F, on: bool| {
+                        let sw_r = D2D_RECT_F {
+                            left: r.right - 44.0,
+                            top: (r.top + r.bottom) * 0.5 - 11.0,
+                            right: r.right - 4.0,
+                            bottom: (r.top + r.bottom) * 0.5 + 11.0,
+                        };
+                        let sh = sw_r.bottom - sw_r.top;
+                        let srr = D2D1_ROUNDED_RECT {
+                            rect: sw_r,
+                            radiusX: sh * 0.5,
+                            radiusY: sh * 0.5,
+                        };
+                        if on {
+                            if let Ok(ab) = &accent_b {
+                                rt.FillRoundedRectangle(&srr, ab);
+                            }
+                        } else if let Ok(cb) = &circle_off {
+                            rt.FillRoundedRectangle(&srr, cb);
+                        }
+                        let kx = if on {
+                            sw_r.right - sh * 0.5
+                        } else {
+                            sw_r.left + sh * 0.5
+                        };
+                        if let Ok(kb) = if on { &dark_b } else { &white_b } {
+                            rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F {
+                                        x: kx,
+                                        y: (sw_r.top + sw_r.bottom) * 0.5,
+                                    },
+                                    radiusX: sh * 0.36,
+                                    radiusY: sh * 0.36,
+                                },
+                                kb,
+                            );
+                        }
+                    };
+
+                    // Hotspot mobile row
+                    let hs_r = Self::wifi_hotspot_rect();
+                    if let Ok(wb) = &white_b {
+                        let hx = hs_r.left + 16.0;
+                        let hy = (hs_r.top + hs_r.bottom) * 0.5;
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: hx, y: hy - 1.0 },
+                                radiusX: 1.8,
+                                radiusY: 1.8,
+                            },
+                            wb,
+                        );
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: hx, y: hy + 1.0 },
+                            D2D_POINT_2F { x: hx, y: hy + 7.0 },
+                            wb,
+                            1.5,
+                            None,
+                        );
+                        for dx in [-4.5_f32, 4.5] {
+                            rt.DrawLine(
+                                D2D_POINT_2F { x: hx + dx, y: hy - 5.0 },
+                                D2D_POINT_2F { x: hx + dx, y: hy + 2.0 },
+                                wb,
+                                1.4,
+                                None,
+                            );
+                        }
+                        let lw: Vec<u16> = OsStr::new("Hotspot mobile").encode_wide().collect();
+                        rt.DrawText(
+                            &lw,
+                            &self.sub_fmt,
+                            &D2D_RECT_F {
+                                left: hs_r.left + 38.0,
+                                top: hs_r.top,
+                                right: hs_r.right - 54.0,
+                                bottom: hs_r.bottom,
+                            },
+                            wb,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                    draw_mini_switch(hs_r, false);
+
+                    // Modalità aereo row
+                    let ap_r = Self::wifi_airplane_rect();
+                    if let Ok(wb) = &white_b {
+                        let ax = ap_r.left + 16.0;
+                        let ay = (ap_r.top + ap_r.bottom) * 0.5;
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: ax - 6.5, y: ay },
+                            D2D_POINT_2F { x: ax + 6.5, y: ay },
+                            wb,
+                            1.7,
+                            None,
+                        );
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: ax - 1.0, y: ay - 6.5 },
+                            D2D_POINT_2F { x: ax + 2.0, y: ay },
+                            wb,
+                            1.6,
+                            None,
+                        );
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: ax - 1.0, y: ay + 6.5 },
+                            D2D_POINT_2F { x: ax + 2.0, y: ay },
+                            wb,
+                            1.6,
+                            None,
+                        );
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: ax - 6.0, y: ay - 3.0 },
+                            D2D_POINT_2F { x: ax - 4.0, y: ay },
+                            wb,
+                            1.4,
+                            None,
+                        );
+                        rt.DrawLine(
+                            D2D_POINT_2F { x: ax - 6.0, y: ay + 3.0 },
+                            D2D_POINT_2F { x: ax - 4.0, y: ay },
+                            wb,
+                            1.4,
+                            None,
+                        );
+                        let lw: Vec<u16> = OsStr::new("Modalità aereo").encode_wide().collect();
+                        rt.DrawText(
+                            &lw,
+                            &self.sub_fmt,
+                            &D2D_RECT_F {
+                                left: ap_r.left + 38.0,
+                                top: ap_r.top,
+                                right: ap_r.right - 54.0,
+                                bottom: ap_r.bottom,
+                            },
+                            wb,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                    draw_mini_switch(ap_r, self.airplane_on);
                 } else if self.page == ControlPage::Bluetooth {
                     // Bluetooth sub-page
                     if !self.bt_on {

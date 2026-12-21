@@ -14,10 +14,12 @@ pub struct PinnedApp {
 #[serde(rename_all = "snake_case")]
 pub enum BackgroundStyle {
     Obsidian,
+    LiquidDark,
+    LiquidLight,
     LiquidGlass,
     IceBlue,
-    Midnight,
     Frosted,
+    Midnight,
     Emerald,
     Ocean,
     Crimson,
@@ -32,12 +34,14 @@ impl Default for BackgroundStyle {
 }
 
 impl BackgroundStyle {
-    pub const ALL: [BackgroundStyle; 10] = [
+    pub const ALL: [BackgroundStyle; 12] = [
         BackgroundStyle::Obsidian,
+        BackgroundStyle::LiquidDark,
+        BackgroundStyle::LiquidLight,
         BackgroundStyle::LiquidGlass,
         BackgroundStyle::IceBlue,
-        BackgroundStyle::Midnight,
         BackgroundStyle::Frosted,
+        BackgroundStyle::Midnight,
         BackgroundStyle::Emerald,
         BackgroundStyle::Ocean,
         BackgroundStyle::Crimson,
@@ -48,10 +52,12 @@ impl BackgroundStyle {
     pub fn label(self) -> &'static str {
         match self {
             BackgroundStyle::Obsidian => "Ossidiana",
-            BackgroundStyle::LiquidGlass => "Liquid",
+            BackgroundStyle::LiquidDark => "Liq. Scuro",
+            BackgroundStyle::LiquidLight => "Liq. Chiaro",
+            BackgroundStyle::LiquidGlass => "Liq. Blu",
             BackgroundStyle::IceBlue => "Ghiaccio",
-            BackgroundStyle::Midnight => "Viola",
             BackgroundStyle::Frosted => "Vetro",
+            BackgroundStyle::Midnight => "Viola",
             BackgroundStyle::Emerald => "Smeraldo",
             BackgroundStyle::Ocean => "Oceano",
             BackgroundStyle::Crimson => "Rubino",
@@ -63,10 +69,12 @@ impl BackgroundStyle {
     pub fn swatch_rgb(self) -> (f32, f32, f32) {
         match self {
             BackgroundStyle::Obsidian => (0.14, 0.15, 0.18),
+            BackgroundStyle::LiquidDark => (0.09, 0.10, 0.11),
+            BackgroundStyle::LiquidLight => (0.76, 0.78, 0.82),
             BackgroundStyle::LiquidGlass => (0.42, 0.62, 0.80),
             BackgroundStyle::IceBlue => (0.34, 0.76, 0.98),
+            BackgroundStyle::Frosted => (0.58, 0.62, 0.70),
             BackgroundStyle::Midnight => (0.48, 0.30, 0.78),
-            BackgroundStyle::Frosted => (0.66, 0.70, 0.78),
             BackgroundStyle::Emerald => (0.18, 0.72, 0.50),
             BackgroundStyle::Ocean => (0.14, 0.58, 0.68),
             BackgroundStyle::Crimson => (0.78, 0.20, 0.30),
@@ -86,6 +94,22 @@ impl BackgroundStyle {
                 [1.0, 1.0, 1.0, 0.24],
                 [1.0, 1.0, 1.0, 0.06],
                 false,
+            ),
+            BackgroundStyle::LiquidDark => (
+                [0.13, 0.135, 0.145, (a * 0.76).clamp(0.52, 0.80)],
+                [0.065, 0.068, 0.074, (a * 0.82).clamp(0.58, 0.85)],
+                [0.035, 0.038, 0.044, (a * 0.88).clamp(0.64, 0.89)],
+                [1.0, 1.0, 1.0, 0.52],
+                [1.0, 1.0, 1.0, 0.18],
+                true,
+            ),
+            BackgroundStyle::LiquidLight => (
+                [0.44, 0.46, 0.50, (a * 0.64).clamp(0.44, 0.68)],
+                [0.30, 0.32, 0.36, (a * 0.70).clamp(0.50, 0.74)],
+                [0.20, 0.22, 0.26, (a * 0.76).clamp(0.56, 0.79)],
+                [1.0, 1.0, 1.0, 0.74],
+                [1.0, 1.0, 1.0, 0.28],
+                true,
             ),
             BackgroundStyle::LiquidGlass => (
                 [0.24, 0.30, 0.40, (a * 0.70).clamp(0.45, 0.76)],
@@ -401,6 +425,8 @@ pub struct AppearanceConfig {
     pub magnification_enabled: bool,
     #[serde(default = "default_mag_scale")]
     pub magnification_scale: f32,
+    #[serde(default = "default_mag_tilt")]
+    pub magnification_tilt: f32,
     #[serde(default = "default_true")]
     pub show_music_pill: bool,
     #[serde(default = "default_true")]
@@ -451,6 +477,7 @@ impl Default for AppearanceConfig {
             bg_opacity: default_bg_opacity(),
             magnification_enabled: true,
             magnification_scale: default_mag_scale(),
+            magnification_tilt: default_mag_tilt(),
             show_music_pill: true,
             show_osd: true,
             active_window_border: true,
@@ -869,6 +896,56 @@ impl Default for StickyNoteConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartMenuConfig {
+    #[serde(default = "default_true")]
+    pub show_dock_button: bool,
+    #[serde(default = "default_true")]
+    pub use_custom_start: bool,
+    #[serde(default = "default_true")]
+    pub intercept_win_key: bool,
+    #[serde(default)]
+    pub bg_style: BackgroundStyle,
+    #[serde(default)]
+    pub bg_style_end: Option<BackgroundStyle>,
+    #[serde(default = "default_start_opacity")]
+    pub bg_opacity: f32,
+    #[serde(default = "default_start_w")]
+    pub width: i32,
+    #[serde(default = "default_start_h")]
+    pub height: i32,
+    #[serde(default = "default_start_cols")]
+    pub pinned_cols: usize,
+    #[serde(default = "default_true")]
+    pub show_search: bool,
+    #[serde(default = "default_true")]
+    pub show_pinned: bool,
+    #[serde(default = "default_true")]
+    pub show_all_apps: bool,
+    #[serde(default = "default_true")]
+    pub show_footer: bool,
+}
+
+impl Default for StartMenuConfig {
+    fn default() -> Self {
+        Self {
+            show_dock_button: true,
+            use_custom_start: true,
+            intercept_win_key: true,
+            bg_style: BackgroundStyle::Obsidian,
+            bg_style_end: None,
+            bg_opacity: default_start_opacity(),
+            width: default_start_w(),
+            height: default_start_h(),
+            pinned_cols: default_start_cols(),
+            show_search: true,
+            show_pinned: true,
+            show_all_apps: true,
+            show_footer: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DockConfig {
     #[serde(default)]
     pub appearance: AppearanceConfig,
@@ -882,6 +959,8 @@ pub struct DockConfig {
     pub music_card: MusicCardConfig,
     #[serde(default)]
     pub sticky_note: StickyNoteConfig,
+    #[serde(default)]
+    pub start_menu: StartMenuConfig,
     #[serde(default)]
     pub pinned: Vec<PinnedApp>,
 }
@@ -919,6 +998,9 @@ fn default_bg_opacity() -> f32 {
 fn default_mag_scale() -> f32 {
     1.52
 }
+fn default_mag_tilt() -> f32 {
+    1.0
+}
 fn default_trigger_zone() -> i32 {
     10
 }
@@ -951,6 +1033,18 @@ fn default_note_opacity() -> f32 {
 }
 fn default_note_font() -> f32 {
     14.5
+}
+fn default_start_opacity() -> f32 {
+    0.92
+}
+fn default_start_w() -> i32 {
+    560
+}
+fn default_start_h() -> i32 {
+    590
+}
+fn default_start_cols() -> usize {
+    5
 }
 
 impl DockConfig {
@@ -1054,6 +1148,7 @@ impl DockConfig {
             radial_menu: RadialMenuConfig::default(),
             music_card: MusicCardConfig::default(),
             sticky_note: StickyNoteConfig::default(),
+            start_menu: StartMenuConfig::default(),
             pinned,
         }
     }

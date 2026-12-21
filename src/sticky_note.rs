@@ -32,6 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const WM_NOTE_CHANGED: u32 = WM_APP + 35;
+pub const WM_TOGGLE_NOTE: u32 = WM_APP + 36;
 
 const SHADOW_PAD: i32 = 12;
 const HEADER_H: f32 = 36.0;

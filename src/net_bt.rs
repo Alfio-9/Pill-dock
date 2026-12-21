@@ -6,6 +6,11 @@ use windows::Win32::Devices::Bluetooth::{
     BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice,
     BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS,
 };
+use windows::Win32::NetworkManagement::IpHelper::{GetIfTable, MIB_IFTABLE};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+};
+use windows::core::w;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -19,6 +24,84 @@ pub struct WifiNetwork {
 pub struct BtDevice {
     pub name: String,
     pub connected: bool,
+}
+
+/// Returns `Some("1 Gbps")` / `Some("100 Mbps")` if an Ethernet cable is connected, else `None`.
+pub fn query_ethernet_status() -> Option<String> {
+    unsafe {
+        let mut size: u32 = 0;
+        let _ = GetIfTable(None, &mut size, false);
+        if size == 0 || size > 512 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let table_ptr = buf.as_mut_ptr() as *mut MIB_IFTABLE;
+        if GetIfTable(Some(table_ptr), &mut size, false) != 0 {
+            return None;
+        }
+        let table = &*table_ptr;
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        for r in rows {
+            // IF_TYPE_ETHERNET_CSMACD == 6, IF_OPER_STATUS_OPERATIONAL == 5 (or CONNECTED == 4)
+            if r.dwType == 6 && r.dwOperStatus.0 >= 4 && r.dwSpeed > 0 {
+                let desc_len = (r.dwDescrLen as usize).min(r.bDescr.len());
+                let desc = String::from_utf8_lossy(&r.bDescr[..desc_len]).to_lowercase();
+                if desc.contains("virtual")
+                    || desc.contains("hyper-v")
+                    || desc.contains("vpn")
+                    || desc.contains("tap-")
+                    || desc.contains("bluetooth")
+                    || desc.contains("loopback")
+                    || desc.contains("vmware")
+                    || desc.contains("vbox")
+                {
+                    continue;
+                }
+                let mbps = r.dwSpeed / 1_000_000;
+                if mbps >= 1000 {
+                    let gbps = (mbps as f32) / 1000.0;
+                    if (gbps - gbps.round()).abs() < 0.05 {
+                        return Some(format!("{} Gbps", gbps.round() as u32));
+                    }
+                    return Some(format!("{:.1} Gbps", gbps));
+                } else if mbps > 0 {
+                    return Some(format!("{} Mbps", mbps));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Returns true if Windows Airplane Mode is currently active.
+pub fn query_airplane_mode() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SYSTEM\CurrentControlSet\Control\RadioManagement\SystemRadioState"),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut val: u32 = 0;
+        let mut sz = std::mem::size_of::<u32>() as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            w!(""),
+            None,
+            None,
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut sz),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        ok && val == 1
+    }
 }
 
 /// Returns `(wifi_on, bluetooth_on)` using WinRT `Windows.Devices.Radios.Radio`.
