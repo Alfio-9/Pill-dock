@@ -1,0 +1,1626 @@
+use crate::audio_viz::{AudioVizSnapshot, VIZ_BANDS};
+use crate::layered::{trim_working_set, LayeredSurface};
+use crate::media::{MediaCommand, MediaState};
+use std::f32::consts::PI;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use windows::core::w;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowLongPtrW, KillTimer, LoadCursorW,
+    PostMessageW, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_HAND, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::Foundation::Numerics::Matrix3x2;
+
+pub const WM_MUSIC_CARD_CMD: u32 = WM_APP + 10;
+pub const MUSIC_CMD_PREV: usize = 1;
+pub const MUSIC_CMD_PLAY_PAUSE: usize = 2;
+pub const MUSIC_CMD_NEXT: usize = 3;
+pub const MUSIC_CMD_REDOCK: usize = 4;
+pub const MUSIC_CMD_POS_SAVED: usize = 5;
+pub const MUSIC_CMD_VOL_UP: usize = 6;
+pub const MUSIC_CMD_VOL_DOWN: usize = 7;
+
+const TIMER_FLUID: usize = 1;
+
+const CARD_W: i32 = 220;
+const CARD_H: i32 = 300;
+/// Generous transparent canvas margin so ferrofluid spikes, tendrils & droplets deform freely
+const FLUID_PAD: i32 = 38;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardButton {
+    Prev,
+    PlayPause,
+    Next,
+    Redock,
+}
+
+pub struct MusicCardWindow {
+    pub hwnd: HWND,
+    owner_hwnd: HWND,
+    d2d_factory: ID2D1Factory,
+    rt: ID2D1DCRenderTarget,
+    title_format: IDWriteTextFormat,
+    artist_format: IDWriteTextFormat,
+    surface: Option<LayeredSurface>,
+    art_bitmap: Option<(String, ID2D1Bitmap)>,
+    media_state: Option<MediaState>,
+
+    pub detached: bool,
+    visible: bool,
+    pub pos_x: i32,
+    pub pos_y: i32,
+
+    hovered_btn: Option<CardButton>,
+    card_hovered: bool,
+    tracking_mouse: bool,
+
+    // Drag state
+    dragging: bool,
+    drag_offset_x: i32,
+    drag_offset_y: i32,
+    dock_snap_y: i32,
+
+    // Ferrofluid spring-damper physics state
+    last_pos_x: f32,
+    last_pos_y: f32,
+    vel_x: f32,
+    vel_y: f32,
+    wobble_x: f32,
+    wobble_y: f32,
+    wobble_vx: f32,
+    wobble_vy: f32,
+    fluid_energy: f32, // 0.0 = calm resting card, 1.0+ = intense ferrofluid spikes & droplets
+    dock_pull: f32,    // 0.0..1.0 downward magnetic tendril pull toward the dock
+    pop_scale: f32,    // elastic pop-in scale on detach / snap-out on attach
+    pop_vel: f32,
+    phase: f32,
+    snapping_back: bool,
+    anim_running: bool,
+    viz: AudioVizSnapshot,
+    viz_intensity: f32,
+}
+
+impl MusicCardWindow {
+    pub fn new(
+        hinstance: HINSTANCE,
+        owner_hwnd: HWND,
+        d2d_factory: ID2D1Factory,
+        rt: ID2D1DCRenderTarget,
+        dwrite: &IDWriteFactory,
+    ) -> windows::core::Result<Box<Self>> {
+        let title_format = unsafe {
+            let f = dwrite.CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                14.5,
+                w!("it-IT"),
+            )?;
+            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            f
+        };
+        let artist_format = unsafe {
+            let f = dwrite.CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                12.0,
+                w!("it-IT"),
+            )?;
+            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            f
+        };
+
+        let mut card = Box::new(Self {
+            hwnd: HWND(std::ptr::null_mut()),
+            owner_hwnd,
+            d2d_factory,
+            rt,
+            title_format,
+            artist_format,
+            surface: None,
+            art_bitmap: None,
+            media_state: None,
+            detached: false,
+            visible: false,
+            pos_x: 100,
+            pos_y: 100,
+            hovered_btn: None,
+            card_hovered: false,
+            tracking_mouse: false,
+            dragging: false,
+            drag_offset_x: 0,
+            drag_offset_y: 0,
+            dock_snap_y: 900,
+            last_pos_x: 100.0,
+            last_pos_y: 100.0,
+            vel_x: 0.0,
+            vel_y: 0.0,
+            wobble_x: 0.0,
+            wobble_y: 0.0,
+            wobble_vx: 0.0,
+            wobble_vy: 0.0,
+            fluid_energy: 0.0,
+            dock_pull: 0.0,
+            pop_scale: 1.0,
+            pop_vel: 0.0,
+            phase: 0.0,
+            snapping_back: false,
+            anim_running: false,
+            viz: AudioVizSnapshot::default(),
+            viz_intensity: 1.0,
+        });
+
+        unsafe {
+            let class_name = w!("PillDockMusicCardClass");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(music_card_wnd_proc),
+                hInstance: hinstance,
+                hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+
+            let ptr = &mut *card as *mut MusicCardWindow as *mut std::ffi::c_void;
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                class_name,
+                w!("PillDock Music"),
+                WS_POPUP,
+                0,
+                0,
+                CARD_W + FLUID_PAD * 2,
+                CARD_H + FLUID_PAD * 2,
+                None,
+                None,
+                hinstance,
+                Some(ptr),
+            )?;
+            card.hwnd = hwnd;
+        }
+
+        Ok(card)
+    }
+
+    pub fn restore_detached_state(&mut self, x: Option<i32>, y: Option<i32>, monitor_rect: RECT) {
+        let win_w = CARD_W + FLUID_PAD * 2;
+        let win_h = CARD_H + FLUID_PAD * 2;
+        self.detached = true;
+        self.dock_snap_y = monitor_rect.bottom - 95;
+        self.pos_x = x
+            .unwrap_or(monitor_rect.right - win_w - 24)
+            .clamp(monitor_rect.left, monitor_rect.right - win_w);
+        self.pos_y = y
+            .unwrap_or(monitor_rect.bottom - win_h - 110)
+            .clamp(monitor_rect.top, monitor_rect.bottom - win_h);
+        self.last_pos_x = self.pos_x as f32;
+        self.last_pos_y = self.pos_y as f32;
+    }
+
+    pub fn detach_at(
+        &mut self,
+        center_x: i32,
+        center_y: i32,
+        monitor_rect: RECT,
+        media: Option<MediaState>,
+        begin_drag: bool,
+    ) {
+        self.detached = true;
+        self.snapping_back = false;
+        self.media_state = media;
+        self.dock_snap_y = monitor_rect.bottom - 95;
+
+        let win_w = CARD_W + FLUID_PAD * 2;
+        let win_h = CARD_H + FLUID_PAD * 2;
+        self.pos_x = (center_x - win_w / 2).clamp(monitor_rect.left, monitor_rect.right - win_w);
+        self.pos_y = (center_y - win_h / 2).clamp(monitor_rect.top, monitor_rect.bottom - win_h);
+        self.last_pos_x = self.pos_x as f32;
+        self.last_pos_y = self.pos_y as f32;
+
+        // Strong ferrofluid detach impulse: liquid pop + downward magnetic neck pull
+        self.fluid_energy = 1.35;
+        self.dock_pull = 1.0;
+        self.pop_scale = 0.68;
+        self.pop_vel = 0.14;
+        self.wobble_x = 0.0;
+        self.wobble_y = 22.0;
+        self.wobble_vy = -8.0;
+        self.vel_x = 0.0;
+        self.vel_y = -18.0;
+
+        self.render();
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+            if !self.visible {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                self.visible = true;
+            }
+            if begin_drag {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                self.dragging = true;
+                self.drag_offset_x = pt.x - self.pos_x;
+                self.drag_offset_y = pt.y - self.pos_y;
+                SetCapture(self.hwnd);
+            }
+        }
+        self.ensure_anim_timer();
+    }
+
+    pub fn begin_redock_animation(&mut self) {
+        if !self.detached || self.snapping_back {
+            return;
+        }
+        self.snapping_back = true;
+        self.dragging = false;
+        self.fluid_energy = 1.3;
+        self.dock_pull = 1.0;
+        self.pop_vel = -0.10;
+        self.ensure_anim_timer();
+    }
+
+    pub fn redock(&mut self) {
+        self.detached = false;
+        self.dragging = false;
+        self.snapping_back = false;
+        self.stop_anim_timer();
+        if self.visible {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.visible = false;
+        }
+        self.surface = None;
+        self.art_bitmap = None;
+        trim_working_set();
+    }
+
+    pub fn update_viz(&mut self, snap: AudioVizSnapshot, intensity: f32) {
+        let was_active = self.viz.active;
+        let int_changed = (self.viz_intensity - intensity).abs() > 0.01;
+        self.viz = snap;
+        self.viz_intensity = intensity.clamp(0.2, 2.0);
+        if snap.active {
+            self.phase = (self.phase + 0.09 + snap.energy * 0.14 * self.viz_intensity) % (2.0 * PI);
+        }
+        if self.visible && (snap.active || was_active || int_changed) {
+            self.render();
+        }
+    }
+
+    pub fn update_media(&mut self, media: Option<MediaState>, monitor_rect: RECT) {
+        self.dock_snap_y = monitor_rect.bottom - 95;
+        let changed = match (&self.media_state, &media) {
+            (None, None) => false,
+            (Some(a), Some(b)) => a.track_key != b.track_key || a.is_playing != b.is_playing,
+            _ => true,
+        };
+        self.media_state = media;
+
+        if !self.detached {
+            return;
+        }
+
+        if self.media_state.is_none() {
+            if self.visible {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                self.visible = false;
+            }
+        } else {
+            if changed || !self.visible {
+                self.render();
+            }
+            if !self.visible {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
+                self.visible = true;
+            }
+        }
+    }
+
+    fn ensure_anim_timer(&mut self) {
+        if !self.anim_running {
+            self.anim_running = true;
+            unsafe {
+                SetTimer(self.hwnd, TIMER_FLUID, 16, None);
+            }
+        }
+    }
+
+    fn stop_anim_timer(&mut self) {
+        if self.anim_running {
+            self.anim_running = false;
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_FLUID);
+            }
+        }
+    }
+
+    fn tick_fluid(&mut self) {
+        self.phase += 0.22;
+
+        // Instantaneous velocity from window motion
+        let dx = self.pos_x as f32 - self.last_pos_x;
+        let dy = self.pos_y as f32 - self.last_pos_y;
+        self.last_pos_x = self.pos_x as f32;
+        self.last_pos_y = self.pos_y as f32;
+
+        self.vel_x = self.vel_x * 0.72 + dx * 0.55;
+        self.vel_y = self.vel_y * 0.72 + dy * 0.55;
+        let speed = (self.vel_x * self.vel_x + self.vel_y * self.vel_y).sqrt();
+
+        // Feed velocity into ferrofluid energy & spring-damper wobble
+        let target_energy = (speed / 22.0).clamp(0.0, 1.35);
+        if target_energy > self.fluid_energy {
+            self.fluid_energy += (target_energy - self.fluid_energy) * 0.35;
+        } else {
+            self.fluid_energy *= 0.90;
+        }
+
+        // Elastic spring-damper for liquid inertia wobble
+        let target_wx = (-self.vel_x * 1.15).clamp(-24.0, 24.0);
+        let target_wy = (-self.vel_y * 1.15).clamp(-24.0, 24.0);
+        let stiffness = 0.24;
+        let damping = 0.72;
+        self.wobble_vx = (self.wobble_vx + (target_wx - self.wobble_x) * stiffness) * damping;
+        self.wobble_vy = (self.wobble_vy + (target_wy - self.wobble_y) * stiffness) * damping;
+        self.wobble_x += self.wobble_vx;
+        self.wobble_y += self.wobble_vy;
+
+        // Magnetic dock pull when dragging near bottom edge
+        let card_bottom = self.pos_y + FLUID_PAD + CARD_H;
+        let near_dock = if self.snapping_back {
+            1.0
+        } else if self.dragging && card_bottom > self.dock_snap_y - 75 {
+            ((card_bottom - (self.dock_snap_y - 75)) as f32 / 90.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.dock_pull += (near_dock - self.dock_pull) * 0.25;
+        if near_dock > 0.1 {
+            self.fluid_energy = self.fluid_energy.max(near_dock * 0.95);
+        }
+
+        // Elastic pop scale (on detach or snap-back shrink)
+        if self.snapping_back {
+            self.pop_scale -= 0.09;
+            self.pos_y += 14;
+            self.wobble_y += 3.5;
+            if self.pop_scale <= 0.35 {
+                self.snapping_back = false;
+                self.send_owner_cmd(MUSIC_CMD_REDOCK);
+                return;
+            }
+        } else {
+            let pop_force = (1.0 - self.pop_scale) * 0.28;
+            self.pop_vel = (self.pop_vel + pop_force) * 0.68;
+            self.pop_scale += self.pop_vel;
+        }
+
+        self.render();
+
+        // Stop 60fps timer when completely settled (0% CPU at rest!)
+        let settled = !self.dragging
+            && !self.snapping_back
+            && self.fluid_energy < 0.015
+            && self.dock_pull < 0.015
+            && self.wobble_x.abs() < 0.15
+            && self.wobble_y.abs() < 0.15
+            && self.wobble_vx.abs() < 0.1
+            && self.wobble_vy.abs() < 0.1
+            && (self.pop_scale - 1.0).abs() < 0.005
+            && self.pop_vel.abs() < 0.005;
+
+        if settled {
+            self.fluid_energy = 0.0;
+            self.dock_pull = 0.0;
+            self.wobble_x = 0.0;
+            self.wobble_y = 0.0;
+            self.pop_scale = 1.0;
+            self.render();
+            self.stop_anim_timer();
+        }
+    }
+
+    fn button_rects() -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
+        let ox = FLUID_PAD as f32;
+        let oy = FLUID_PAD as f32;
+        let cx = ox + CARD_W as f32 * 0.5;
+
+        let play_sz = 36.0;
+        let side_sz = 28.0;
+        let gap = 16.0;
+        let row_cy = oy + 268.0;
+
+        let play = D2D_RECT_F {
+            left: cx - play_sz * 0.5,
+            top: row_cy - play_sz * 0.5,
+            right: cx + play_sz * 0.5,
+            bottom: row_cy + play_sz * 0.5,
+        };
+        let prev = D2D_RECT_F {
+            left: play.left - gap - side_sz,
+            top: row_cy - side_sz * 0.5,
+            right: play.left - gap,
+            bottom: row_cy + side_sz * 0.5,
+        };
+        let next = D2D_RECT_F {
+            left: play.right + gap,
+            top: row_cy - side_sz * 0.5,
+            right: play.right + gap + side_sz,
+            bottom: row_cy + side_sz * 0.5,
+        };
+        let redock = D2D_RECT_F {
+            left: ox + CARD_W as f32 - 38.0,
+            top: oy + 22.0,
+            right: ox + CARD_W as f32 - 14.0,
+            bottom: oy + 46.0,
+        };
+        (prev, play, next, redock)
+    }
+
+    fn hit_test_btn(&self, x: i32, y: i32) -> Option<CardButton> {
+        let fx = x as f32;
+        let fy = y as f32;
+        let (prev, play, next, redock) = Self::button_rects();
+        let in_r = |r: D2D_RECT_F| fx >= r.left && fx <= r.right && fy >= r.top && fy <= r.bottom;
+        if in_r(prev) {
+            Some(CardButton::Prev)
+        } else if in_r(play) {
+            Some(CardButton::PlayPause)
+        } else if in_r(next) {
+            Some(CardButton::Next)
+        } else if in_r(redock) {
+            Some(CardButton::Redock)
+        } else {
+            None
+        }
+    }
+
+    fn on_left_down(&mut self, x: i32, y: i32) {
+        if self.hit_test_btn(x, y).is_some() {
+            return;
+        }
+        let mut pt = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        self.dragging = true;
+        self.drag_offset_x = pt.x - self.pos_x;
+        self.drag_offset_y = pt.y - self.pos_y;
+        self.fluid_energy = self.fluid_energy.max(0.45);
+        unsafe {
+            SetCapture(self.hwnd);
+        }
+        self.ensure_anim_timer();
+    }
+
+    fn on_mouse_move(&mut self, x: i32, y: i32) {
+        if !self.tracking_mouse {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            self.tracking_mouse = true;
+            self.card_hovered = true;
+            if !self.anim_running {
+                self.render();
+            }
+        }
+
+        if self.dragging {
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                self.pos_x = pt.x - self.drag_offset_x;
+                self.pos_y = pt.y - self.drag_offset_y;
+                self.ensure_anim_timer();
+            }
+            return;
+        }
+
+        let hit = self.hit_test_btn(x, y);
+        if hit != self.hovered_btn {
+            self.hovered_btn = hit;
+            self.render();
+        }
+    }
+
+    fn on_left_up(&mut self, x: i32, y: i32) {
+        if self.dragging {
+            self.dragging = false;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let card_bottom_y = self.pos_y + FLUID_PAD + CARD_H;
+            if card_bottom_y >= self.dock_snap_y {
+                self.begin_redock_animation();
+            } else {
+                // Elastic release ripple + persist new desktop position
+                self.fluid_energy = self.fluid_energy.max(0.55);
+                self.send_owner_cmd(MUSIC_CMD_POS_SAVED);
+                self.ensure_anim_timer();
+            }
+            return;
+        }
+
+        if let Some(btn) = self.hit_test_btn(x, y) {
+            match btn {
+                CardButton::Prev => self.send_owner_cmd(MUSIC_CMD_PREV),
+                CardButton::PlayPause => self.send_owner_cmd(MUSIC_CMD_PLAY_PAUSE),
+                CardButton::Next => self.send_owner_cmd(MUSIC_CMD_NEXT),
+                CardButton::Redock => self.begin_redock_animation(),
+            }
+        }
+    }
+
+    fn on_right_up(&mut self) {
+        self.begin_redock_animation();
+    }
+
+    fn on_mouse_leave(&mut self) {
+        self.tracking_mouse = false;
+        self.card_hovered = false;
+        self.hovered_btn = None;
+        if !self.anim_running {
+            self.render();
+        }
+    }
+
+    fn send_owner_cmd(&self, cmd: usize) {
+        unsafe {
+            let _ = PostMessageW(self.owner_hwnd, WM_MUSIC_CARD_CMD, WPARAM(cmd), LPARAM(0));
+        }
+    }
+
+    /// Builds a smooth closed organic ferrofluid PathGeometry around the card perimeter.
+    unsafe fn build_ferrofluid_geometry(
+        &self,
+        ox: f32,
+        oy: f32,
+        cw: f32,
+        ch: f32,
+        corner_r: f32,
+        expand: f32,
+    ) -> Option<ID2D1PathGeometry> {
+        let cx = ox + cw * 0.5;
+        let cy = oy + ch * 0.5;
+        let hw = cw * 0.5 * self.pop_scale + expand;
+        let hh = ch * 0.5 * self.pop_scale + expand;
+        let r = (corner_r * self.pop_scale + expand * 0.5).min(hw).min(hh);
+
+        let n = 40usize;
+        let mut pts = Vec::with_capacity(n);
+        let audio_e = if self.viz.active {
+            (self.viz.energy * self.viz_intensity).clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        let energy = (self.fluid_energy + audio_e * 0.85).clamp(0.0, 2.0);
+
+        for i in 0..n {
+            let angle = (i as f32 / n as f32) * 2.0 * PI;
+            let ca = angle.cos();
+            let sa = angle.sin();
+
+            // Exact point on a rounded rectangle at ray angle `angle`
+            let (bx, by) = rounded_rect_ray_point(hw, hh, r, ca, sa);
+
+            // 1. Directional inertia lag (trailing edge stretches like magnetic liquid)
+            let dot_w = ca * self.wobble_x + sa * self.wobble_y;
+            let lag_push = if dot_w > 0.0 {
+                dot_w * 0.65
+            } else {
+                dot_w * 0.22
+            };
+
+            // 2. Multi-harmonic ferrofluid magnetic spikes (drag + live audio bands!)
+            let band_idx = (i * VIZ_BANDS / n) % VIZ_BANDS;
+            let band_val = if self.viz.active {
+                self.viz.bands[band_idx] * self.viz_intensity
+            } else {
+                0.0
+            };
+            let spike_wave = (angle * 5.0 + self.phase).sin() * 0.55
+                + (angle * 8.0 - self.phase * 1.35).sin() * 0.30
+                + (angle * 3.0 + self.phase * 0.7).cos() * 0.15;
+            let drag_amp = self.fluid_energy.clamp(0.0, 1.4)
+                * 8.5
+                * (0.45 + 0.55 * (dot_w.max(0.0) / 14.0).min(1.0));
+            let audio_amp = (band_val * 9.5 + audio_e * 4.5).min(18.0);
+            let radial_audio = (0.35 + 0.65 * (0.5 + 0.5 * spike_wave)) * audio_amp;
+
+            // 3. Downward magnetic bridge pull when detaching or approaching the dock
+            let bottom_focus = sa.max(0.0).powi(4);
+            let pull_y = self.dock_pull * bottom_focus * 26.0;
+            let pull_pinch = self.dock_pull * bottom_focus * 10.0 * ca;
+
+            let radial = lag_push + spike_wave * drag_amp + radial_audio;
+            let px = cx + bx + ca * radial - pull_pinch + self.wobble_x * 0.12;
+            let py = cy + by + sa * radial + pull_y + self.wobble_y * 0.12;
+            pts.push(D2D_POINT_2F { x: px, y: py });
+        }
+        let _ = energy;
+
+        let geo = self.d2d_factory.CreatePathGeometry().ok()?;
+        let sink = geo.Open().ok()?;
+        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+
+        // Smooth closed Catmull-Rom spline converted to cubic Bezier segments
+        let tension = 1.0 / 6.0;
+        for i in 0..n {
+            let p0 = pts[(i + n - 1) % n];
+            let p1 = pts[i];
+            let p2 = pts[(i + 1) % n];
+            let p3 = pts[(i + 2) % n];
+
+            let c1 = D2D_POINT_2F {
+                x: p1.x + (p2.x - p0.x) * tension,
+                y: p1.y + (p2.y - p0.y) * tension,
+            };
+            let c2 = D2D_POINT_2F {
+                x: p2.x - (p3.x - p1.x) * tension,
+                y: p2.y - (p3.y - p1.y) * tension,
+            };
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: c1,
+                point2: c2,
+                point3: p2,
+            });
+        }
+
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        let _ = sink.Close();
+        Some(geo)
+    }
+
+    fn render(&mut self) {
+        let win_w = CARD_W + FLUID_PAD * 2;
+        let win_h = CARD_H + FLUID_PAD * 2;
+
+        if self.surface.is_none() {
+            self.surface = LayeredSurface::new(win_w, win_h).ok();
+        }
+        let ox = FLUID_PAD as f32;
+        let oy = FLUID_PAD as f32;
+        let cw = CARD_W as f32;
+        let ch = CARD_H as f32;
+        let radius = 22.0;
+        let is_fluid = self.fluid_energy > 0.02
+            || self.viz.active
+            || self.dock_pull > 0.02
+            || (self.pop_scale - 1.0).abs() > 0.005;
+
+        let (fluid_sh_geo, fluid_body_geo) = if is_fluid {
+            unsafe {
+                (
+                    self.build_ferrofluid_geometry(ox, oy + 4.0, cw, ch, radius, 4.5),
+                    self.build_ferrofluid_geometry(ox, oy, cw, ch, radius, 0.0),
+                )
+            }
+        } else {
+            (None, None)
+        };
+
+        let Some(surf) = self.surface.as_mut() else {
+            return;
+        };
+
+        surf.clear_transparent();
+        if surf.bind(&self.rt).is_err() {
+            return;
+        }
+
+        unsafe {
+            let rt = &self.rt;
+            rt.BeginDraw();
+            rt.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+
+            // 0. Subtle adaptive ambient backlight glow behind the card (derived from album cover)
+            let (ar, ag, ab) = self
+                .media_state
+                .as_ref()
+                .map(|m| m.accent_rgb)
+                .unwrap_or((0.35, 0.55, 0.95));
+            let glow_stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: D2D1_COLOR_F {
+                        r: ar,
+                        g: ag,
+                        b: ab,
+                        a: 0.30,
+                    },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.58,
+                    color: D2D1_COLOR_F {
+                        r: ar,
+                        g: ag,
+                        b: ab,
+                        a: 0.11,
+                    },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: D2D1_COLOR_F {
+                        r: ar,
+                        g: ag,
+                        b: ab,
+                        a: 0.0,
+                    },
+                },
+            ];
+            if let Ok(gsc) = rt.CreateGradientStopCollection(
+                &glow_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                let gcx = ox + cw * 0.5 + self.wobble_x * 0.2;
+                let gcy = oy + ch * 0.42 + self.wobble_y * 0.2;
+                let rx = (cw * 0.5 + FLUID_PAD as f32 - 2.0) * self.pop_scale;
+                let ry = (ch * 0.5 + FLUID_PAD as f32 - 2.0) * self.pop_scale;
+                let rgp = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                    center: D2D_POINT_2F { x: gcx, y: gcy },
+                    gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                    radiusX: rx,
+                    radiusY: ry,
+                };
+                if let Ok(glow_brush) = rt.CreateRadialGradientBrush(&rgp, None, &gsc) {
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: gcx, y: gcy },
+                            radiusX: rx,
+                            radiusY: ry,
+                        },
+                        &glow_brush,
+                    );
+                }
+            }
+
+            // 1. Trailing ferrofluid droplets & magnetic bridge droplets (when moving / detaching / snapping)
+            if self.fluid_energy > 0.14 || self.dock_pull > 0.14 {
+                let cx = ox + cw * 0.5;
+                let cy = oy + ch * 0.5;
+                let drop_fill = rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 0.055,
+                        g: 0.060,
+                        b: 0.075,
+                        a: (0.88 * self.fluid_energy.max(self.dock_pull)).min(0.92),
+                    },
+                    None,
+                );
+                let drop_rim = rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: (0.28 * self.fluid_energy.max(self.dock_pull)).min(0.32),
+                    },
+                    None,
+                );
+
+                // Trailing droplets behind velocity vector
+                let vlen = (self.wobble_x * self.wobble_x + self.wobble_y * self.wobble_y).sqrt();
+                if vlen > 2.5 {
+                    let nx = self.wobble_x / vlen;
+                    let ny = self.wobble_y / vlen;
+                    let px = -ny;
+                    let py = nx;
+                    for (k, (dist_f, side_f, rad)) in [
+                        (1.02, -0.32, 8.5),
+                        (1.06, 0.28, 7.0),
+                        (1.12, 0.02, 5.2),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let jitter = (self.phase * 1.4 + k as f32 * 2.1).sin() * 4.0;
+                        let edge_x = cx + nx * (cw * 0.46 * dist_f) + px * (cw * 0.25 * side_f + jitter);
+                        let edge_y = cy + ny * (ch * 0.46 * dist_f) + py * (ch * 0.25 * side_f + jitter);
+                        let r_d = rad * self.fluid_energy.clamp(0.3, 1.15);
+                        let ell = D2D1_ELLIPSE {
+                            point: D2D_POINT_2F {
+                                x: edge_x,
+                                y: edge_y,
+                            },
+                            radiusX: r_d,
+                            radiusY: r_d * 0.85,
+                        };
+                        if let Ok(df) = &drop_fill {
+                            rt.FillEllipse(&ell, df);
+                        }
+                        if let Ok(dr) = &drop_rim {
+                            rt.DrawEllipse(&ell, dr, 1.0, None);
+                        }
+                    }
+                }
+
+                // Magnetic downward droplets when pulling out of / snapping into the dock
+                if self.dock_pull > 0.18 {
+                    for (k, (y_extra, x_off, rad)) in
+                        [(16.0, -14.0, 6.5), (24.0, 0.0, 8.0), (18.0, 15.0, 5.5)]
+                            .iter()
+                            .enumerate()
+                    {
+                        let sway = (self.phase * 1.8 + k as f32 * 1.7).sin() * 3.0;
+                        let ell = D2D1_ELLIPSE {
+                            point: D2D_POINT_2F {
+                                x: cx + x_off + sway,
+                                y: oy + ch * self.pop_scale + y_extra * self.dock_pull,
+                            },
+                            radiusX: rad * self.dock_pull,
+                            radiusY: (rad * 1.25) * self.dock_pull,
+                        };
+                        if let Ok(df) = &drop_fill {
+                            rt.FillEllipse(&ell, df);
+                        }
+                        if let Ok(dr) = &drop_rim {
+                            rt.DrawEllipse(&ell, dr, 1.0, None);
+                        }
+                    }
+                }
+            }
+
+            // 2. Card body + soft shadow + obsidian smoked-glass gradient with subtle cover tint + specular border
+            let bg_stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: D2D1_COLOR_F {
+                        r: 0.092 + ar * 0.085,
+                        g: 0.098 + ag * 0.085,
+                        b: 0.115 + ab * 0.085,
+                        a: 0.93,
+                    },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.52,
+                    color: D2D1_COLOR_F {
+                        r: 0.055 + ar * 0.025,
+                        g: 0.059 + ag * 0.025,
+                        b: 0.072 + ab * 0.025,
+                        a: 0.95,
+                    },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: D2D1_COLOR_F {
+                        r: 0.036,
+                        g: 0.039,
+                        b: 0.049,
+                        a: 0.97,
+                    },
+                },
+            ];
+            let border_stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: D2D1_COLOR_F {
+                        r: 0.72 + ar * 0.28,
+                        g: 0.72 + ag * 0.28,
+                        b: 0.72 + ab * 0.28,
+                        a: 0.30 + 0.14 * self.fluid_energy.min(1.0),
+                    },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.5,
+                    color: D2D1_COLOR_F {
+                        r: 0.85,
+                        g: 0.90,
+                        b: 1.0,
+                        a: 0.13 + 0.08 * self.fluid_energy.min(1.0),
+                    },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.08,
+                    },
+                },
+            ];
+
+            if is_fluid {
+                // Ferrofluid deformed shadow
+                if let Some(sh_geo) = &fluid_sh_geo {
+                    if let Ok(sh_b) = rt.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.24,
+                        },
+                        None,
+                    ) {
+                        rt.FillGeometry(sh_geo, &sh_b, None);
+                    }
+                }
+
+                // Ferrofluid deformed body + glossy metallic-liquid rim
+                if let Some(body_geo) = &fluid_body_geo {
+                    if let Ok(sc) = rt.CreateGradientStopCollection(
+                        &bg_stops,
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    ) {
+                        let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                            startPoint: D2D_POINT_2F { x: 0.0, y: oy },
+                            endPoint: D2D_POINT_2F { x: 0.0, y: oy + ch },
+                        };
+                        if let Ok(bg) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
+                            rt.FillGeometry(body_geo, &bg, None);
+                        }
+                    }
+                    if let Ok(sc) = rt.CreateGradientStopCollection(
+                        &border_stops,
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    ) {
+                        let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                            startPoint: D2D_POINT_2F { x: 0.0, y: oy },
+                            endPoint: D2D_POINT_2F { x: 0.0, y: oy + ch },
+                        };
+                        if let Ok(bb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
+                            rt.DrawGeometry(
+                                body_geo,
+                                &bb,
+                                1.2 + 0.5 * self.fluid_energy.min(1.0),
+                                None,
+                            );
+                        }
+                    }
+                }
+            } else {
+                // Razor-sharp resting portrait card
+                for (spread, y_off, alpha) in [(6.0, 5.0, 0.14), (3.0, 3.0, 0.22), (1.2, 1.5, 0.28)]
+                {
+                    if let Ok(sh) = rt.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: alpha,
+                        },
+                        None,
+                    ) {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: ox - spread,
+                                top: oy - spread + y_off,
+                                right: ox + cw + spread,
+                                bottom: oy + ch + spread + y_off,
+                            },
+                            radiusX: radius + spread * 0.5,
+                            radiusY: radius + spread * 0.5,
+                        };
+                        rt.FillRoundedRectangle(&rr, &sh);
+                    }
+                }
+
+                let card_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: ox + 0.5,
+                        top: oy + 0.5,
+                        right: ox + cw - 0.5,
+                        bottom: oy + ch - 0.5,
+                    },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+
+                if let Ok(sc) = rt.CreateGradientStopCollection(
+                    &bg_stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                ) {
+                    let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: D2D_POINT_2F { x: 0.0, y: oy },
+                        endPoint: D2D_POINT_2F { x: 0.0, y: oy + ch },
+                    };
+                    if let Ok(bg) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
+                        rt.FillRoundedRectangle(&card_rr, &bg);
+                    }
+                }
+                if let Ok(sc) = rt.CreateGradientStopCollection(
+                    &border_stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                ) {
+                    let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: D2D_POINT_2F { x: 0.0, y: oy },
+                        endPoint: D2D_POINT_2F { x: 0.0, y: oy + ch },
+                    };
+                    if let Ok(bb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
+                        rt.DrawRoundedRectangle(&card_rr, &bb, 1.1, None);
+                    }
+                }
+            }
+
+            // 3. Apply gentle elastic transform for inner content during pop/drag
+            let center_x = ox + cw * 0.5;
+            let center_y = oy + ch * 0.5;
+            let s = self.pop_scale.clamp(0.3, 1.15);
+            let tx = center_x * (1.0 - s) + self.wobble_x * 0.14;
+            let ty = center_y * (1.0 - s) + self.wobble_y * 0.14;
+            let xform = Matrix3x2 {
+                M11: s,
+                M12: 0.0,
+                M21: 0.0,
+                M22: s,
+                M31: tx,
+                M32: ty,
+            };
+            rt.SetTransform(&xform);
+
+            // 4. Large Rounded Album Cover at Top (188x188)
+            let art_rect = D2D_RECT_F {
+                left: ox + 16.0,
+                top: oy + 16.0,
+                right: ox + cw - 16.0,
+                bottom: oy + 16.0 + (cw - 32.0),
+            };
+            let art_rr = D2D1_ROUNDED_RECT {
+                rect: art_rect,
+                radiusX: 14.0,
+                radiusY: 14.0,
+            };
+
+            if let Some(ms) = &self.media_state {
+                if let Some(art) = &ms.album_art {
+                    let needs_upload = match &self.art_bitmap {
+                        Some((k, _)) => k != &ms.track_key,
+                        None => true,
+                    };
+                    if needs_upload {
+                        let props = D2D1_BITMAP_PROPERTIES {
+                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                            },
+                            dpiX: 96.0,
+                            dpiY: 96.0,
+                        };
+                        if let Ok(bmp) = rt.CreateBitmap(
+                            D2D_SIZE_U {
+                                width: art.width,
+                                height: art.height,
+                            },
+                            Some(art.bgra.as_ptr() as *const std::ffi::c_void),
+                            art.width * 4,
+                            &props,
+                        ) {
+                            self.art_bitmap = Some((ms.track_key.clone(), bmp));
+                        }
+                    }
+                    if let Some((_, bmp)) = &self.art_bitmap {
+                        // Clip album art cleanly to rounded corners
+                        if let (Ok(clip_geo), Ok(layer)) = (
+                            self.d2d_factory.CreateRoundedRectangleGeometry(&art_rr),
+                            rt.CreateLayer(None),
+                        ) {
+                            let lp = D2D1_LAYER_PARAMETERS {
+                                contentBounds: art_rect,
+                                geometricMask: std::mem::ManuallyDrop::new(Some(clip_geo.into())),
+                                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                maskTransform: Matrix3x2::identity(),
+                                opacity: 1.0,
+                                opacityBrush: std::mem::ManuallyDrop::new(None),
+                                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                            };
+                            rt.PushLayer(&lp, &layer);
+                            rt.DrawBitmap(
+                                bmp,
+                                Some(&art_rect),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                            rt.PopLayer();
+                            let _ = std::mem::ManuallyDrop::into_inner(lp.geometricMask);
+                        } else {
+                            rt.DrawBitmap(
+                                bmp,
+                                Some(&art_rect),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                        }
+                    }
+                } else if let Ok(ph) = rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 0.14,
+                        g: 0.16,
+                        b: 0.20,
+                        a: 1.0,
+                    },
+                    None,
+                ) {
+                    rt.FillRoundedRectangle(&art_rr, &ph);
+                }
+
+                // Subtle rounded rim around album cover
+                if let Ok(fb) = rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.14,
+                    },
+                    None,
+                ) {
+                    rt.DrawRoundedRectangle(&art_rr, &fb, 1.0, None);
+                }
+
+                // 5. Centered Title & Artist below cover
+                if let Ok(tb) = rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 0.96,
+                        g: 0.97,
+                        b: 0.99,
+                        a: 1.0,
+                    },
+                    None,
+                ) {
+                    let wide: Vec<u16> = OsStr::new(&ms.title).encode_wide().collect();
+                    let tr = D2D_RECT_F {
+                        left: ox + 16.0,
+                        top: oy + 210.0,
+                        right: ox + cw - 16.0,
+                        bottom: oy + 230.0,
+                    };
+                    rt.DrawText(
+                        &wide,
+                        &self.title_format,
+                        &tr,
+                        &tb,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+                if !ms.artist.is_empty() {
+                    if let Ok(ab) = rt.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: 0.65,
+                            g: 0.68,
+                            b: 0.75,
+                            a: 0.92,
+                        },
+                        None,
+                    ) {
+                        let wide: Vec<u16> = OsStr::new(&ms.artist).encode_wide().collect();
+                        let ar = D2D_RECT_F {
+                            left: ox + 16.0,
+                            top: oy + 229.0,
+                            right: ox + cw - 16.0,
+                            bottom: oy + 245.0,
+                        };
+                        rt.DrawText(
+                            &wide,
+                            &self.artist_format,
+                            &ar,
+                            &ab,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+
+                // 6. Centered Transport Controls at Bottom + Hover Re-dock Button on Cover Top-Right
+                let (prev_r, play_r, next_r, redock_r) = Self::button_rects();
+                let hover_bg = rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.20,
+                    },
+                    None,
+                );
+                let play_bg = rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.13,
+                    },
+                    None,
+                );
+                let redock_bg = rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 0.05,
+                        g: 0.06,
+                        b: 0.08,
+                        a: 0.72,
+                    },
+                    None,
+                );
+                let glyph = rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 0.96,
+                        g: 0.97,
+                        b: 1.0,
+                        a: 0.96,
+                    },
+                    None,
+                );
+
+                for (kind, r) in [
+                    (CardButton::Prev, prev_r),
+                    (CardButton::PlayPause, play_r),
+                    (CardButton::Next, next_r),
+                    (CardButton::Redock, redock_r),
+                ] {
+                    if kind == CardButton::Redock && !self.card_hovered && !self.dragging {
+                        continue;
+                    }
+                    let bx = (r.left + r.right) * 0.5;
+                    let by = (r.top + r.bottom) * 0.5;
+                    let rad = (r.right - r.left) * 0.5;
+
+                    let ell = D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: bx, y: by },
+                        radiusX: rad,
+                        radiusY: rad,
+                    };
+
+                    if self.hovered_btn == Some(kind) {
+                        if let Ok(hb) = &hover_bg {
+                            rt.FillEllipse(&ell, hb);
+                        }
+                    } else if kind == CardButton::PlayPause {
+                        if let Ok(pb) = &play_bg {
+                            rt.FillEllipse(&ell, pb);
+                        }
+                    } else if kind == CardButton::Redock {
+                        if let Ok(rb) = &redock_bg {
+                            rt.FillEllipse(&ell, rb);
+                        }
+                    }
+
+                    if let Ok(gb) = &glyph {
+                        match kind {
+                            CardButton::Prev => {
+                                rt.DrawLine(
+                                    D2D_POINT_2F {
+                                        x: bx - 5.2,
+                                        y: by - 5.2,
+                                    },
+                                    D2D_POINT_2F {
+                                        x: bx - 5.2,
+                                        y: by + 5.2,
+                                    },
+                                    gb,
+                                    1.7,
+                                    None,
+                                );
+                                draw_tri(
+                                    &self.d2d_factory,
+                                    rt,
+                                    gb,
+                                    D2D_POINT_2F {
+                                        x: bx - 3.2,
+                                        y: by,
+                                    },
+                                    D2D_POINT_2F {
+                                        x: bx + 5.2,
+                                        y: by - 5.2,
+                                    },
+                                    D2D_POINT_2F {
+                                        x: bx + 5.2,
+                                        y: by + 5.2,
+                                    },
+                                );
+                            }
+                            CardButton::PlayPause => {
+                                if ms.is_playing {
+                                    rt.FillRectangle(
+                                        &D2D_RECT_F {
+                                            left: bx - 4.6,
+                                            top: by - 6.2,
+                                            right: bx - 1.5,
+                                            bottom: by + 6.2,
+                                        },
+                                        gb,
+                                    );
+                                    rt.FillRectangle(
+                                        &D2D_RECT_F {
+                                            left: bx + 1.5,
+                                            top: by - 6.2,
+                                            right: bx + 4.6,
+                                            bottom: by + 6.2,
+                                        },
+                                        gb,
+                                    );
+                                } else {
+                                    draw_tri(
+                                        &self.d2d_factory,
+                                        rt,
+                                        gb,
+                                        D2D_POINT_2F {
+                                            x: bx - 4.0,
+                                            y: by - 6.4,
+                                        },
+                                        D2D_POINT_2F {
+                                            x: bx + 6.6,
+                                            y: by,
+                                        },
+                                        D2D_POINT_2F {
+                                            x: bx - 4.0,
+                                            y: by + 6.4,
+                                        },
+                                    );
+                                }
+                            }
+                            CardButton::Next => {
+                                draw_tri(
+                                    &self.d2d_factory,
+                                    rt,
+                                    gb,
+                                    D2D_POINT_2F {
+                                        x: bx - 5.2,
+                                        y: by - 5.2,
+                                    },
+                                    D2D_POINT_2F {
+                                        x: bx + 3.2,
+                                        y: by,
+                                    },
+                                    D2D_POINT_2F {
+                                        x: bx - 5.2,
+                                        y: by + 5.2,
+                                    },
+                                );
+                                rt.DrawLine(
+                                    D2D_POINT_2F {
+                                        x: bx + 5.2,
+                                        y: by - 5.2,
+                                    },
+                                    D2D_POINT_2F {
+                                        x: bx + 5.2,
+                                        y: by + 5.2,
+                                    },
+                                    gb,
+                                    1.7,
+                                    None,
+                                );
+                            }
+                            CardButton::Redock => {
+                                rt.DrawLine(
+                                    D2D_POINT_2F { x: bx, y: by - 4.2 },
+                                    D2D_POINT_2F { x: bx, y: by + 2.4 },
+                                    gb,
+                                    1.5,
+                                    None,
+                                );
+                                rt.DrawLine(
+                                    D2D_POINT_2F {
+                                        x: bx - 3.2,
+                                        y: by - 0.6,
+                                    },
+                                    D2D_POINT_2F { x: bx, y: by + 2.4 },
+                                    gb,
+                                    1.5,
+                                    None,
+                                );
+                                rt.DrawLine(
+                                    D2D_POINT_2F {
+                                        x: bx + 3.2,
+                                        y: by - 0.6,
+                                    },
+                                    D2D_POINT_2F { x: bx, y: by + 2.4 },
+                                    gb,
+                                    1.5,
+                                    None,
+                                );
+                                rt.DrawLine(
+                                    D2D_POINT_2F {
+                                        x: bx - 4.2,
+                                        y: by + 4.8,
+                                    },
+                                    D2D_POINT_2F {
+                                        x: bx + 4.2,
+                                        y: by + 4.8,
+                                    },
+                                    gb,
+                                    1.5,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            rt.SetTransform(&Matrix3x2::identity());
+            let _ = rt.EndDraw(None, None);
+        }
+
+        surf.present(self.hwnd, self.pos_x, self.pos_y);
+    }
+}
+
+/// Computes the exact intersection of a ray `(ca, sa)` from origin with a centered rounded rectangle.
+fn rounded_rect_ray_point(hw: f32, hh: f32, r: f32, ca: f32, sa: f32) -> (f32, f32) {
+    let tx = if ca.abs() > 1e-5 {
+        hw / ca.abs()
+    } else {
+        f32::MAX
+    };
+    let ty = if sa.abs() > 1e-5 {
+        hh / sa.abs()
+    } else {
+        f32::MAX
+    };
+    let t = tx.min(ty);
+    let mut x = ca * t;
+    let mut y = sa * t;
+
+    let ix = hw - r;
+    let iy = hh - r;
+    if x.abs() > ix && y.abs() > iy {
+        let sx = x.signum();
+        let sy = y.signum();
+        let cx = sx * ix;
+        let cy = sy * iy;
+        // Ray-circle intersection for the corner arc
+        let b = -(ca * cx + sa * cy);
+        let c = cx * cx + cy * cy - r * r;
+        let disc = (b * b - c).max(0.0).sqrt();
+        let tc = -b + disc;
+        x = ca * tc;
+        y = sa * tc;
+    }
+    (x, y)
+}
+
+pub fn decode_owner_cmd(wparam: usize) -> Option<MediaCommand> {
+    match wparam {
+        MUSIC_CMD_PREV => Some(MediaCommand::Previous),
+        MUSIC_CMD_PLAY_PAUSE => Some(MediaCommand::TogglePlayPause),
+        MUSIC_CMD_NEXT => Some(MediaCommand::Next),
+        _ => None,
+    }
+}
+
+unsafe fn draw_tri(
+    factory: &ID2D1Factory,
+    rt: &ID2D1DCRenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    p0: D2D_POINT_2F,
+    p1: D2D_POINT_2F,
+    p2: D2D_POINT_2F,
+) {
+    if let Ok(geo) = factory.CreatePathGeometry() {
+        if let Ok(sink) = geo.Open() {
+            sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(p1);
+            sink.AddLine(p2);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            rt.FillGeometry(&geo, brush, None);
+        }
+    }
+}
+
+unsafe extern "system" fn music_card_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MusicCardWindow;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let card = &mut *ptr;
+
+    match msg {
+        WM_TIMER => {
+            if wparam.0 == TIMER_FLUID {
+                card.tick_fluid();
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            card.on_left_down(x, y);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            card.on_mouse_move(x, y);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            card.on_left_up(x, y);
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            card.on_right_up();
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            if delta > 0 {
+                card.send_owner_cmd(MUSIC_CMD_VOL_UP);
+            } else if delta < 0 {
+                card.send_owner_cmd(MUSIC_CMD_VOL_DOWN);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            card.on_mouse_leave();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

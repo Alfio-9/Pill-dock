@@ -1,0 +1,1099 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PinnedApp {
+    pub name: String,
+    pub exe_path: String,
+    #[serde(default)]
+    pub args: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundStyle {
+    Obsidian,
+    LiquidGlass,
+    IceBlue,
+    Midnight,
+    Frosted,
+    Emerald,
+    Ocean,
+    Crimson,
+    Sakura,
+    Amber,
+}
+
+impl Default for BackgroundStyle {
+    fn default() -> Self {
+        Self::Obsidian
+    }
+}
+
+impl BackgroundStyle {
+    pub const ALL: [BackgroundStyle; 10] = [
+        BackgroundStyle::Obsidian,
+        BackgroundStyle::LiquidGlass,
+        BackgroundStyle::IceBlue,
+        BackgroundStyle::Midnight,
+        BackgroundStyle::Frosted,
+        BackgroundStyle::Emerald,
+        BackgroundStyle::Ocean,
+        BackgroundStyle::Crimson,
+        BackgroundStyle::Sakura,
+        BackgroundStyle::Amber,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BackgroundStyle::Obsidian => "Ossidiana",
+            BackgroundStyle::LiquidGlass => "Liquid",
+            BackgroundStyle::IceBlue => "Ghiaccio",
+            BackgroundStyle::Midnight => "Viola",
+            BackgroundStyle::Frosted => "Vetro",
+            BackgroundStyle::Emerald => "Smeraldo",
+            BackgroundStyle::Ocean => "Oceano",
+            BackgroundStyle::Crimson => "Rubino",
+            BackgroundStyle::Sakura => "Rosa",
+            BackgroundStyle::Amber => "Ambra",
+        }
+    }
+
+    pub fn swatch_rgb(self) -> (f32, f32, f32) {
+        match self {
+            BackgroundStyle::Obsidian => (0.14, 0.15, 0.18),
+            BackgroundStyle::LiquidGlass => (0.42, 0.62, 0.80),
+            BackgroundStyle::IceBlue => (0.34, 0.76, 0.98),
+            BackgroundStyle::Midnight => (0.48, 0.30, 0.78),
+            BackgroundStyle::Frosted => (0.66, 0.70, 0.78),
+            BackgroundStyle::Emerald => (0.18, 0.72, 0.50),
+            BackgroundStyle::Ocean => (0.14, 0.58, 0.68),
+            BackgroundStyle::Crimson => (0.78, 0.20, 0.30),
+            BackgroundStyle::Sakura => (0.86, 0.44, 0.66),
+            BackgroundStyle::Amber => (0.86, 0.58, 0.22),
+        }
+    }
+
+    /// Returns `(top_rgba, mid_rgba, bot_rgba, border_top_rgba, border_bot_rgba, liquid_sheen)`.
+    pub fn colors(self, opacity: f32) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], bool) {
+        let a = opacity.clamp(0.55, 0.96);
+        match self {
+            BackgroundStyle::Obsidian => (
+                [0.095, 0.102, 0.118, a],
+                [0.055, 0.060, 0.072, (a + 0.04).min(0.96)],
+                [0.038, 0.041, 0.050, (a + 0.07).min(0.97)],
+                [1.0, 1.0, 1.0, 0.24],
+                [1.0, 1.0, 1.0, 0.06],
+                false,
+            ),
+            BackgroundStyle::LiquidGlass => (
+                [0.24, 0.30, 0.40, (a * 0.70).clamp(0.45, 0.76)],
+                [0.12, 0.16, 0.23, (a * 0.76).clamp(0.50, 0.82)],
+                [0.08, 0.11, 0.17, (a * 0.82).clamp(0.56, 0.86)],
+                [0.85, 0.95, 1.0, 0.55],
+                [0.55, 0.80, 1.0, 0.18],
+                true,
+            ),
+            BackgroundStyle::IceBlue => (
+                [0.14, 0.28, 0.44, (a * 0.82).clamp(0.55, 0.88)],
+                [0.09, 0.18, 0.30, (a * 0.88).clamp(0.62, 0.92)],
+                [0.05, 0.11, 0.20, (a * 0.92).clamp(0.68, 0.95)],
+                [0.68, 0.90, 1.0, 0.52],
+                [0.35, 0.72, 1.0, 0.18],
+                true,
+            ),
+            BackgroundStyle::Midnight => (
+                [0.17, 0.11, 0.28, (a * 0.88).clamp(0.60, 0.92)],
+                [0.10, 0.07, 0.18, (a * 0.92).clamp(0.66, 0.95)],
+                [0.06, 0.04, 0.11, (a * 0.95).clamp(0.72, 0.97)],
+                [0.82, 0.68, 1.0, 0.44],
+                [0.56, 0.38, 0.95, 0.15],
+                true,
+            ),
+            BackgroundStyle::Frosted => (
+                [0.30, 0.33, 0.39, (a * 0.74).clamp(0.50, 0.80)],
+                [0.20, 0.22, 0.27, (a * 0.80).clamp(0.56, 0.85)],
+                [0.14, 0.16, 0.20, (a * 0.85).clamp(0.62, 0.89)],
+                [1.0, 1.0, 1.0, 0.48],
+                [1.0, 1.0, 1.0, 0.16],
+                true,
+            ),
+            BackgroundStyle::Emerald => (
+                [0.08, 0.23, 0.18, (a * 0.88).clamp(0.60, 0.92)],
+                [0.05, 0.14, 0.11, (a * 0.92).clamp(0.66, 0.95)],
+                [0.03, 0.09, 0.07, (a * 0.95).clamp(0.72, 0.97)],
+                [0.54, 0.98, 0.78, 0.46],
+                [0.24, 0.78, 0.56, 0.16],
+                true,
+            ),
+            BackgroundStyle::Ocean => (
+                [0.07, 0.22, 0.28, (a * 0.86).clamp(0.58, 0.91)],
+                [0.04, 0.14, 0.19, (a * 0.90).clamp(0.64, 0.94)],
+                [0.02, 0.09, 0.13, (a * 0.94).clamp(0.70, 0.96)],
+                [0.50, 0.92, 1.0, 0.48],
+                [0.20, 0.68, 0.82, 0.16],
+                true,
+            ),
+            BackgroundStyle::Crimson => (
+                [0.27, 0.09, 0.13, (a * 0.88).clamp(0.60, 0.92)],
+                [0.17, 0.05, 0.08, (a * 0.92).clamp(0.66, 0.95)],
+                [0.10, 0.03, 0.05, (a * 0.95).clamp(0.72, 0.97)],
+                [1.0, 0.56, 0.64, 0.46],
+                [0.85, 0.26, 0.36, 0.16],
+                true,
+            ),
+            BackgroundStyle::Sakura => (
+                [0.28, 0.13, 0.22, (a * 0.86).clamp(0.58, 0.91)],
+                [0.18, 0.08, 0.15, (a * 0.90).clamp(0.64, 0.94)],
+                [0.11, 0.05, 0.09, (a * 0.94).clamp(0.70, 0.96)],
+                [1.0, 0.72, 0.88, 0.48],
+                [0.88, 0.44, 0.68, 0.16],
+                true,
+            ),
+            BackgroundStyle::Amber => (
+                [0.26, 0.18, 0.08, (a * 0.88).clamp(0.60, 0.92)],
+                [0.16, 0.11, 0.05, (a * 0.92).clamp(0.66, 0.95)],
+                [0.10, 0.07, 0.03, (a * 0.95).clamp(0.72, 0.97)],
+                [1.0, 0.82, 0.50, 0.46],
+                [0.88, 0.56, 0.20, 0.16],
+                true,
+            ),
+        }
+    }
+
+    /// Resolves either a single-color vertical gradient (`end == None`) or a smooth
+    /// left-to-right two-color horizontal gradient (`end == Some(e)`).
+    /// Returns `(c0, c1, c2, b0, b1, liquid_sheen, is_horizontal)`.
+    pub fn resolved_gradient(
+        self,
+        end: Option<BackgroundStyle>,
+        opacity: f32,
+    ) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], bool, bool) {
+        if let Some(end_style) = end {
+            let (l_top, l_mid, _, lb_top, _, l_sheen) = self.colors(opacity);
+            let (r_top, r_mid, _, rb_top, _, r_sheen) = end_style.colors(opacity);
+            // Rich left & right stops (blend top + mid so horizontal gradient is vivid yet dark)
+            let c0 = [
+                l_top[0] * 0.58 + l_mid[0] * 0.42,
+                l_top[1] * 0.58 + l_mid[1] * 0.42,
+                l_top[2] * 0.58 + l_mid[2] * 0.42,
+                (l_top[3] + l_mid[3]) * 0.5,
+            ];
+            let c2 = [
+                r_top[0] * 0.58 + r_mid[0] * 0.42,
+                r_top[1] * 0.58 + r_mid[1] * 0.42,
+                r_top[2] * 0.58 + r_mid[2] * 0.42,
+                (r_top[3] + r_mid[3]) * 0.5,
+            ];
+            let c1 = [
+                (c0[0] + c2[0]) * 0.5,
+                (c0[1] + c2[1]) * 0.5,
+                (c0[2] + c2[2]) * 0.5,
+                (c0[3] + c2[3]) * 0.5,
+            ];
+            let b0 = [lb_top[0], lb_top[1], lb_top[2], (lb_top[3] * 0.92).max(0.24)];
+            let b1 = [rb_top[0], rb_top[1], rb_top[2], (rb_top[3] * 0.92).max(0.24)];
+            (c0, c1, c2, b0, b1, l_sheen || r_sheen || true, true)
+        } else {
+            let (c_top, c_mid, c_bot, b_top, b_bot, sheen) = self.colors(opacity);
+            (c_top, c_mid, c_bot, b_top, b_bot, sheen, false)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentColor {
+    Ice,
+    Blue,
+    Violet,
+    Emerald,
+    Amber,
+    Rose,
+}
+
+impl Default for AccentColor {
+    fn default() -> Self {
+        Self::Ice
+    }
+}
+
+impl AccentColor {
+    pub const ALL: [AccentColor; 6] = [
+        AccentColor::Ice,
+        AccentColor::Blue,
+        AccentColor::Violet,
+        AccentColor::Emerald,
+        AccentColor::Amber,
+        AccentColor::Rose,
+    ];
+
+    pub fn rgb(self) -> (f32, f32, f32) {
+        match self {
+            AccentColor::Ice => (0.86, 0.92, 1.00),
+            AccentColor::Blue => (0.34, 0.65, 1.00),
+            AccentColor::Violet => (0.68, 0.48, 1.00),
+            AccentColor::Emerald => (0.24, 0.89, 0.62),
+            AccentColor::Amber => (1.00, 0.72, 0.30),
+            AccentColor::Rose => (1.00, 0.42, 0.62),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoHideMode {
+    Smart,
+    AlwaysVisible,
+    AlwaysHide,
+}
+
+impl Default for AutoHideMode {
+    fn default() -> Self {
+        Self::AlwaysHide
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndicatorStyle {
+    Dot,
+    Bar,
+    Glow,
+}
+
+impl Default for IndicatorStyle {
+    fn default() -> Self {
+        Self::Dot
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockClickAction {
+    Minimize,
+    NewWindow,
+}
+
+impl Default for DockClickAction {
+    fn default() -> Self {
+        Self::Minimize
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockFormat {
+    Full24h,
+    Full12h,
+    TimeOnly24h,
+}
+
+impl Default for ClockFormat {
+    fn default() -> Self {
+        Self::Full24h
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopIslandPosition {
+    Left,
+    Center,
+    Right,
+}
+
+impl Default for TopIslandPosition {
+    fn default() -> Self {
+        Self::Center
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemePreset {
+    ObsidianMinimal,
+    IceNord,
+    NeonViolet,
+    LiquidGlass,
+}
+
+impl ThemePreset {
+    pub const ALL: [ThemePreset; 4] = [
+        ThemePreset::ObsidianMinimal,
+        ThemePreset::IceNord,
+        ThemePreset::NeonViolet,
+        ThemePreset::LiquidGlass,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemePreset::ObsidianMinimal => "Ossidiana",
+            ThemePreset::IceNord => "Ghiaccio",
+            ThemePreset::NeonViolet => "Neon Viola",
+            ThemePreset::LiquidGlass => "Liquid",
+        }
+    }
+
+    pub fn apply(self, cfg: &mut DockConfig) {
+        match self {
+            ThemePreset::ObsidianMinimal => {
+                cfg.appearance.bg_style = BackgroundStyle::Obsidian;
+                cfg.appearance.bg_opacity = 0.90;
+                cfg.appearance.accent_color = AccentColor::Ice;
+                cfg.appearance.border_aurora = false;
+                cfg.top_island.bg_style = BackgroundStyle::Obsidian;
+                cfg.top_island.bg_opacity = 0.90;
+            }
+            ThemePreset::IceNord => {
+                cfg.appearance.bg_style = BackgroundStyle::IceBlue;
+                cfg.appearance.bg_opacity = 0.86;
+                cfg.appearance.accent_color = AccentColor::Blue;
+                cfg.appearance.border_aurora = false;
+                cfg.top_island.bg_style = BackgroundStyle::IceBlue;
+                cfg.top_island.bg_opacity = 0.86;
+            }
+            ThemePreset::NeonViolet => {
+                cfg.appearance.bg_style = BackgroundStyle::Midnight;
+                cfg.appearance.bg_opacity = 0.90;
+                cfg.appearance.accent_color = AccentColor::Violet;
+                cfg.appearance.border_aurora = true;
+                cfg.top_island.bg_style = BackgroundStyle::Midnight;
+                cfg.top_island.bg_opacity = 0.90;
+            }
+            ThemePreset::LiquidGlass => {
+                cfg.appearance.bg_style = BackgroundStyle::LiquidGlass;
+                cfg.appearance.bg_opacity = 0.82;
+                cfg.appearance.accent_color = AccentColor::Ice;
+                cfg.appearance.border_aurora = false;
+                cfg.top_island.bg_style = BackgroundStyle::LiquidGlass;
+                cfg.top_island.bg_opacity = 0.82;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppearanceConfig {
+    #[serde(default = "default_height")]
+    pub height: i32,
+    #[serde(default = "default_icon_size")]
+    pub icon_size: f32,
+    #[serde(default = "default_item_width")]
+    pub item_width: f32,
+    #[serde(default = "default_bottom_margin")]
+    pub bottom_margin: i32,
+    #[serde(default = "default_corner_roundness")]
+    pub corner_roundness: f32,
+    #[serde(default)]
+    pub indicator_style: IndicatorStyle,
+    #[serde(default = "default_true")]
+    pub bounce_enabled: bool,
+    #[serde(default = "default_true")]
+    pub cursor_glow_enabled: bool,
+    #[serde(default = "default_true")]
+    pub hover_preview_enabled: bool,
+    #[serde(default = "default_true")]
+    pub acrylic_blur: bool,
+    #[serde(default = "default_bg_opacity")]
+    pub bg_opacity: f32,
+    #[serde(default = "default_true")]
+    pub magnification_enabled: bool,
+    #[serde(default = "default_mag_scale")]
+    pub magnification_scale: f32,
+    #[serde(default = "default_true")]
+    pub show_music_pill: bool,
+    #[serde(default = "default_true")]
+    pub show_osd: bool,
+    #[serde(default = "default_true")]
+    pub active_window_border: bool,
+    #[serde(default = "default_border_thickness")]
+    pub border_thickness: f32,
+    #[serde(default = "default_border_glow")]
+    pub border_glow: f32,
+    #[serde(default)]
+    pub border_aurora: bool,
+    #[serde(default = "default_true")]
+    pub focus_dimmer_enabled: bool,
+    #[serde(default = "default_focus_dimmer_opacity")]
+    pub focus_dimmer_opacity: f32,
+    #[serde(default = "default_true")]
+    pub island_events_enabled: bool,
+    #[serde(default = "default_true")]
+    pub audio_visualizer_enabled: bool,
+    #[serde(default = "default_viz_intensity")]
+    pub audio_visualizer_intensity: f32,
+    #[serde(default = "default_true")]
+    pub radial_menu_enabled: bool,
+    #[serde(default = "default_true")]
+    pub show_top_island: bool,
+    #[serde(default)]
+    pub accent_color: AccentColor,
+    #[serde(default)]
+    pub bg_style: BackgroundStyle,
+    #[serde(default)]
+    pub bg_style_end: Option<BackgroundStyle>,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            height: default_height(),
+            icon_size: default_icon_size(),
+            item_width: default_item_width(),
+            bottom_margin: default_bottom_margin(),
+            corner_roundness: default_corner_roundness(),
+            indicator_style: IndicatorStyle::Dot,
+            bounce_enabled: true,
+            cursor_glow_enabled: true,
+            hover_preview_enabled: true,
+            acrylic_blur: true,
+            bg_opacity: default_bg_opacity(),
+            magnification_enabled: true,
+            magnification_scale: default_mag_scale(),
+            show_music_pill: true,
+            show_osd: true,
+            active_window_border: true,
+            border_thickness: default_border_thickness(),
+            border_glow: default_border_glow(),
+            border_aurora: false,
+            focus_dimmer_enabled: true,
+            focus_dimmer_opacity: default_focus_dimmer_opacity(),
+            island_events_enabled: true,
+            audio_visualizer_enabled: true,
+            audio_visualizer_intensity: default_viz_intensity(),
+            radial_menu_enabled: true,
+            show_top_island: true,
+            accent_color: AccentColor::Ice,
+            bg_style: BackgroundStyle::Obsidian,
+            bg_style_end: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BehaviorConfig {
+    #[serde(default)]
+    pub auto_hide_mode: AutoHideMode,
+    #[serde(default)]
+    pub click_action: DockClickAction,
+    #[serde(default = "default_true")]
+    pub top_island_auto_hide: bool,
+    #[serde(default = "default_true")]
+    pub hide_native_taskbar: bool,
+    #[serde(default = "default_true")]
+    pub hide_on_fullscreen: bool,
+    #[serde(default = "default_trigger_zone")]
+    pub hover_trigger_px: i32,
+    #[serde(default = "default_hide_delay")]
+    pub hide_delay_ms: u64,
+}
+
+impl Default for BehaviorConfig {
+    fn default() -> Self {
+        Self {
+            auto_hide_mode: AutoHideMode::AlwaysHide,
+            click_action: DockClickAction::Minimize,
+            top_island_auto_hide: true,
+            hide_native_taskbar: true,
+            hide_on_fullscreen: true,
+            hover_trigger_px: default_trigger_zone(),
+            hide_delay_ms: default_hide_delay(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopIslandMode {
+    CompactClock,
+    AlwaysFull,
+    FullAutoHide,
+}
+
+impl Default for TopIslandMode {
+    fn default() -> Self {
+        Self::CompactClock
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayExpandStyle {
+    Horizontal,
+    Vertical,
+}
+
+impl Default for TrayExpandStyle {
+    fn default() -> Self {
+        Self::Horizontal
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayPosition {
+    Left,
+    Right,
+}
+
+impl Default for TrayPosition {
+    fn default() -> Self {
+        Self::Left
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopIslandConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: TopIslandMode,
+    #[serde(default)]
+    pub position: TopIslandPosition,
+    #[serde(default = "default_height")]
+    pub height: i32,
+    #[serde(default)]
+    pub bg_style: BackgroundStyle,
+    #[serde(default)]
+    pub bg_style_end: Option<BackgroundStyle>,
+    #[serde(default = "default_bg_opacity")]
+    pub bg_opacity: f32,
+    #[serde(default)]
+    pub clock_format: ClockFormat,
+    #[serde(default = "default_true")]
+    pub show_seconds: bool,
+    #[serde(default = "default_true")]
+    pub show_battery: bool,
+    #[serde(default)]
+    pub show_battery_pct: bool,
+    #[serde(default = "default_true")]
+    pub show_volume: bool,
+    #[serde(default = "default_true")]
+    pub show_tray_btn: bool,
+    #[serde(default)]
+    pub tray_expand_style: TrayExpandStyle,
+    #[serde(default)]
+    pub tray_position: TrayPosition,
+    #[serde(default = "default_true")]
+    pub show_sys_monitor: bool,
+    #[serde(default = "default_true")]
+    pub show_weather: bool,
+    #[serde(default = "default_true")]
+    pub show_collapse_btn: bool,
+    #[serde(default = "default_true")]
+    pub show_timer_btn: bool,
+    #[serde(default = "default_true")]
+    pub timer_sound: bool,
+    #[serde(default = "default_timer_presets")]
+    pub timer_presets: [u32; 3],
+}
+
+impl Default for TopIslandConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: TopIslandMode::CompactClock,
+            position: TopIslandPosition::Center,
+            height: default_height(),
+            bg_style: BackgroundStyle::Obsidian,
+            bg_style_end: None,
+            bg_opacity: default_bg_opacity(),
+            clock_format: ClockFormat::Full24h,
+            show_seconds: true,
+            show_battery: true,
+            show_battery_pct: false,
+            show_volume: true,
+            show_tray_btn: true,
+            tray_expand_style: TrayExpandStyle::Horizontal,
+            tray_position: TrayPosition::Left,
+            show_sys_monitor: true,
+            show_weather: true,
+            show_collapse_btn: true,
+            show_timer_btn: true,
+            timer_sound: true,
+            timer_presets: default_timer_presets(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicPosition {
+    DockLeft,
+    DockRight,
+    Floating,
+}
+
+impl Default for MusicPosition {
+    fn default() -> Self {
+        Self::DockRight
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicCardCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Default for MusicCardCorner {
+    fn default() -> Self {
+        Self::BottomRight
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MusicCardConfig {
+    #[serde(default)]
+    pub position: MusicPosition,
+    #[serde(default)]
+    pub corner: MusicCardCorner,
+    #[serde(default)]
+    pub detached: bool,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RadialAction {
+    PlayPause,
+    NextTrack,
+    PrevTrack,
+    MuteAudio,
+    ControlCenter,
+    Screenshot,
+    Settings,
+    Explorer,
+    Launcher,
+    LockPc,
+    ShowDesktop,
+    TaskManager,
+}
+
+impl RadialAction {
+    pub const ALL: [RadialAction; 12] = [
+        RadialAction::PlayPause,
+        RadialAction::NextTrack,
+        RadialAction::PrevTrack,
+        RadialAction::MuteAudio,
+        RadialAction::ControlCenter,
+        RadialAction::Screenshot,
+        RadialAction::Settings,
+        RadialAction::Explorer,
+        RadialAction::Launcher,
+        RadialAction::LockPc,
+        RadialAction::ShowDesktop,
+        RadialAction::TaskManager,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RadialAction::PlayPause => "Play / Pausa",
+            RadialAction::NextTrack => "Brano avanti",
+            RadialAction::PrevTrack => "Brano indietro",
+            RadialAction::MuteAudio => "Silenzia audio",
+            RadialAction::ControlCenter => "Control Center",
+            RadialAction::Screenshot => "Screenshot",
+            RadialAction::Settings => "Impostazioni",
+            RadialAction::Explorer => "Esplora File",
+            RadialAction::Launcher => "Launcher",
+            RadialAction::LockPc => "Blocca PC",
+            RadialAction::ShowDesktop => "Mostra Desktop",
+            RadialAction::TaskManager => "Task Manager",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            RadialAction::PlayPause => "Media",
+            RadialAction::NextTrack => "Avanti",
+            RadialAction::PrevTrack => "Indietro",
+            RadialAction::MuteAudio => "Mute",
+            RadialAction::ControlCenter => "Controlli",
+            RadialAction::Screenshot => "Screen",
+            RadialAction::Settings => "Impost.",
+            RadialAction::Explorer => "File",
+            RadialAction::Launcher => "Cerca",
+            RadialAction::LockPc => "Blocca",
+            RadialAction::ShowDesktop => "Desktop",
+            RadialAction::TaskManager => "Task Mgr",
+        }
+    }
+
+    pub fn step(self, dir: isize) -> Self {
+        let len = Self::ALL.len() as isize;
+        let idx = Self::ALL.iter().position(|&a| a == self).unwrap_or(0) as isize;
+        let next = (idx + dir).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadialSliceConfig {
+    #[serde(default)]
+    pub action: RadialAction,
+    #[serde(default)]
+    pub custom_path: Option<String>,
+    #[serde(default)]
+    pub custom_name: Option<String>,
+}
+
+impl Default for RadialAction {
+    fn default() -> Self {
+        Self::PlayPause
+    }
+}
+
+impl RadialSliceConfig {
+    pub fn builtin(action: RadialAction) -> Self {
+        Self {
+            action,
+            custom_path: None,
+            custom_name: None,
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        if let Some(name) = &self.custom_name {
+            if !name.is_empty() {
+                return name.clone();
+            }
+        }
+        self.action.label().to_string()
+    }
+
+    pub fn short_label(&self) -> String {
+        if let Some(name) = &self.custom_name {
+            if !name.is_empty() {
+                let mut s: String = name.chars().take(10).collect();
+                if name.chars().count() > 10 {
+                    s.push('…');
+                }
+                return s;
+            }
+        }
+        self.action.short_label().to_string()
+    }
+
+    pub fn set_custom(&mut self, path: String) {
+        let name = Path::new(&path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("App")
+            .to_string();
+        self.custom_path = Some(path);
+        self.custom_name = Some(name);
+    }
+
+    pub fn step_builtin(&mut self, dir: isize) {
+        self.custom_path = None;
+        self.custom_name = None;
+        self.action = self.action.step(dir);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RadialMenuConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_radial_slices")]
+    pub slices: [RadialSliceConfig; 6],
+}
+
+impl Default for RadialMenuConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            slices: default_radial_slices(),
+        }
+    }
+}
+
+fn default_radial_slices() -> [RadialSliceConfig; 6] {
+    [
+        RadialSliceConfig::builtin(RadialAction::PlayPause),
+        RadialSliceConfig::builtin(RadialAction::ControlCenter),
+        RadialSliceConfig::builtin(RadialAction::Screenshot),
+        RadialSliceConfig::builtin(RadialAction::Settings),
+        RadialSliceConfig::builtin(RadialAction::Explorer),
+        RadialSliceConfig::builtin(RadialAction::LockPc),
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StickyNoteConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_note_text")]
+    pub text: String,
+    #[serde(default = "default_note_x")]
+    pub x: i32,
+    #[serde(default = "default_note_y")]
+    pub y: i32,
+    #[serde(default = "default_note_w")]
+    pub width: i32,
+    #[serde(default = "default_note_h")]
+    pub height: i32,
+    #[serde(default = "default_note_opacity")]
+    pub opacity: f32,
+    #[serde(default = "default_note_font")]
+    pub font_size: f32,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub always_on_top: bool,
+}
+
+impl Default for StickyNoteConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            text: default_note_text(),
+            x: default_note_x(),
+            y: default_note_y(),
+            width: default_note_w(),
+            height: default_note_h(),
+            opacity: default_note_opacity(),
+            font_size: default_note_font(),
+            locked: false,
+            always_on_top: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DockConfig {
+    #[serde(default)]
+    pub appearance: AppearanceConfig,
+    #[serde(default)]
+    pub behavior: BehaviorConfig,
+    #[serde(default)]
+    pub top_island: TopIslandConfig,
+    #[serde(default)]
+    pub radial_menu: RadialMenuConfig,
+    #[serde(default)]
+    pub music_card: MusicCardConfig,
+    #[serde(default)]
+    pub sticky_note: StickyNoteConfig,
+    #[serde(default)]
+    pub pinned: Vec<PinnedApp>,
+}
+
+fn default_height() -> i32 {
+    58
+}
+fn default_icon_size() -> f32 {
+    31.0
+}
+fn default_item_width() -> f32 {
+    50.0
+}
+fn default_bottom_margin() -> i32 {
+    14
+}
+fn default_corner_roundness() -> f32 {
+    1.0
+}
+fn default_border_thickness() -> f32 {
+    1.9
+}
+fn default_border_glow() -> f32 {
+    0.65
+}
+fn default_focus_dimmer_opacity() -> f32 {
+    0.22
+}
+fn default_viz_intensity() -> f32 {
+    1.0
+}
+fn default_bg_opacity() -> f32 {
+    0.88
+}
+fn default_mag_scale() -> f32 {
+    1.52
+}
+fn default_trigger_zone() -> i32 {
+    10
+}
+fn default_hide_delay() -> u64 {
+    1500
+}
+fn default_true() -> bool {
+    true
+}
+fn default_timer_presets() -> [u32; 3] {
+    [5, 15, 25]
+}
+fn default_note_text() -> String {
+    "• Note rapide\n• Clicca qui per scrivere...".to_string()
+}
+fn default_note_x() -> i32 {
+    -1
+}
+fn default_note_y() -> i32 {
+    96
+}
+fn default_note_w() -> i32 {
+    272
+}
+fn default_note_h() -> i32 {
+    210
+}
+fn default_note_opacity() -> f32 {
+    0.86
+}
+fn default_note_font() -> f32 {
+    14.5
+}
+
+impl DockConfig {
+    pub fn config_path() -> PathBuf {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let dir = PathBuf::from(appdata).join("PillDock");
+            let _ = fs::create_dir_all(&dir);
+            dir.join("config.json")
+        } else {
+            PathBuf::from("config.json")
+        }
+    }
+
+    pub fn load_or_create() -> Self {
+        let path = Self::config_path();
+        if path.exists() {
+            if let Ok(content) = fs::read_to_string(&path) {
+                if let Ok(cfg) = serde_json::from_str::<DockConfig>(&content) {
+                    return cfg;
+                }
+            }
+        }
+        let cfg = Self::default_with_detected_apps();
+        let _ = cfg.save();
+        cfg
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        fs::write(path, json)
+    }
+
+    fn default_with_detected_apps() -> Self {
+        let mut pinned = Vec::new();
+        let candidates = [
+            ("Esplora file", r"C:\Windows\explorer.exe"),
+            (
+                "Chrome",
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            ),
+            (
+                "Edge",
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            ),
+            (
+                "Firefox",
+                r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            ),
+            (
+                "Brave",
+                r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+            ),
+            ("Blocco note", r"C:\Windows\System32\notepad.exe"),
+        ];
+
+        for (name, path) in candidates {
+            if Path::new(path).exists() {
+                pinned.push(PinnedApp {
+                    name: name.to_string(),
+                    exe_path: path.to_string(),
+                    args: String::new(),
+                });
+            }
+        }
+
+        // Check per-user installed apps (Terminal, VS Code, Spotify, Discord)
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let user_candidates = [
+                (
+                    "Terminal",
+                    format!(r"{}\Microsoft\WindowsApps\wt.exe", local),
+                ),
+                (
+                    "VS Code",
+                    format!(r"{}\Programs\Microsoft VS Code\Code.exe", local),
+                ),
+                (
+                    "Spotify",
+                    format!(r"{}\Microsoft\WindowsApps\Spotify.exe", local),
+                ),
+            ];
+            for (name, path) in user_candidates {
+                if Path::new(&path).exists() {
+                    pinned.push(PinnedApp {
+                        name: name.to_string(),
+                        exe_path: path,
+                        args: String::new(),
+                    });
+                }
+            }
+        }
+
+        Self {
+            appearance: AppearanceConfig::default(),
+            behavior: BehaviorConfig::default(),
+            top_island: TopIslandConfig::default(),
+            radial_menu: RadialMenuConfig::default(),
+            music_card: MusicCardConfig::default(),
+            sticky_note: StickyNoteConfig::default(),
+            pinned,
+        }
+    }
+
+    pub fn add_pinned_if_missing(&mut self, name: &str, exe_path: &str) -> bool {
+        let norm = normalize_path(exe_path);
+        if norm.is_empty() || self.pinned.iter().any(|p| normalize_path(&p.exe_path) == norm) {
+            return false;
+        }
+        self.pinned.push(PinnedApp {
+            name: name.to_string(),
+            exe_path: exe_path.to_string(),
+            args: String::new(),
+        });
+        let _ = self.save();
+        true
+    }
+
+    pub fn toggle_pin(&mut self, name: &str, exe_path: &str) -> bool {
+        let norm = normalize_path(exe_path);
+        if let Some(idx) = self
+            .pinned
+            .iter()
+            .position(|p| normalize_path(&p.exe_path) == norm)
+        {
+            self.pinned.remove(idx);
+            let _ = self.save();
+            false
+        } else {
+            self.pinned.push(PinnedApp {
+                name: name.to_string(),
+                exe_path: exe_path.to_string(),
+                args: String::new(),
+            });
+            let _ = self.save();
+            true
+        }
+    }
+}
+
+pub fn normalize_path(path: &str) -> String {
+    path.trim().replace('/', "\\").to_lowercase()
+}
