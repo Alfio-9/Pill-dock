@@ -74,6 +74,7 @@ enum EventKind {
     UsbOn,
     UsbOff,
     TimerDone,
+    WinNotification,
 }
 
 #[derive(Clone)]
@@ -513,6 +514,21 @@ impl TopIslandWindow {
         }
     }
 
+    /// Shows a Windows notification banner inside the Top Island with smooth animation.
+    pub fn show_notification(&mut self, text: String, duration_ms: u64, accent: AccentColor) {
+        self.accent = accent;
+        self.active_event = Some(IslandEvent {
+            kind: EventKind::WinNotification,
+            title: text,
+            started: Instant::now(),
+            duration_ms: duration_ms.clamp(2000, 12000),
+        });
+        self.ensure_anim_timer();
+        if self.visible {
+            self.render();
+        }
+    }
+
     pub fn poll(
         &mut self,
         cfg: &TopIslandConfig,
@@ -695,9 +711,11 @@ impl TopIslandWindow {
                 }
                 self.prev_bt_connected = cur_bt;
             }
-        } else if self.active_event.is_some() {
-            self.active_event = None;
-            event_changed = true;
+        } else if let Some(ev) = &self.active_event {
+            if ev.kind != EventKind::WinNotification && ev.kind != EventKind::TimerDone {
+                self.active_event = None;
+                event_changed = true;
+            }
         }
 
         let has_event = self.active_event.is_some();
@@ -1766,6 +1784,10 @@ impl TopIslandWindow {
                         EventKind::TimerDone => {
                             let (ar, ag, ab) = self.accent.rgb();
                             (ar, ag, ab, "⏱")
+                        }
+                        EventKind::WinNotification => {
+                            let (ar, ag, ab) = self.accent.rgb();
+                            (ar, ag, ab, "🔔")
                         }
                     };
                     // Glowing badge circle on left

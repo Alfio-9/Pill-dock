@@ -40,6 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const WM_SETTINGS_CHANGED: u32 = WM_APP + 20;
+pub const WM_SETTINGS_TEST_NOTIF: u32 = WM_APP + 21;
+pub const WM_SETTINGS_REFRESH_WALLPAPER: u32 = WM_APP + 22;
 
 const PANEL_W: i32 = 660;
 const PANEL_H: i32 = 636;
@@ -82,6 +84,10 @@ enum SliderId {
     StartWidth,
     StartHeight,
     StartOpacity,
+    NotifDuration,
+    WallpaperBoost,
+    AltTabCardWidth,
+    AltTabOpacity,
 }
 
 pub struct SettingsWindow {
@@ -251,13 +257,19 @@ impl SettingsWindow {
         }
     }
 
+    pub fn render_now(&mut self) {
+        if self.visible {
+            self.render();
+        }
+    }
+
     fn content_height(tab: SettingsTab) -> f32 {
         match tab {
             SettingsTab::Dock => 1056.0,
-            SettingsTab::Pillola => 1246.0,
+            SettingsTab::Pillola => 1546.0,
             SettingsTab::Start => 880.0,
             SettingsTab::Radiale => 520.0,
-            SettingsTab::Effetti => 1840.0,
+            SettingsTab::Effetti => 2636.0,
             SettingsTab::Sistema => 320.0,
         }
     }
@@ -359,6 +371,7 @@ impl SettingsWindow {
                 // Tab: Pillola
                 SliderId::TopHeight => 932.0,
                 SliderId::TopOpacity => 982.0,
+                SliderId::NotifDuration => 1446.0,
                 // Tab: Effetti
                 SliderId::MagScale => 552.0,
                 SliderId::MagTilt => 602.0,
@@ -370,6 +383,9 @@ impl SettingsWindow {
                 SliderId::NoteHeight => 1674.0,
                 SliderId::NoteFont => 1724.0,
                 SliderId::NoteOpacity => 1774.0,
+                SliderId::WallpaperBoost => 1982.0,
+                SliderId::AltTabCardWidth => 2348.0,
+                SliderId::AltTabOpacity => 2398.0,
                 // Tab: Start
                 SliderId::StartWidth => 226.0,
                 SliderId::StartHeight => 276.0,
@@ -598,6 +614,29 @@ impl SettingsWindow {
                 ),
                 ((self.config.start_menu.bg_opacity - 0.75) / 0.21).clamp(0.0, 1.0),
             ),
+            SliderId::NotifDuration => (
+                "Durata banner",
+                format!("{:.1}s", self.config.top_island.notif_duration_ms as f32 / 1000.0),
+                ((self.config.top_island.notif_duration_ms as f32 - 2500.0) / 7500.0).clamp(0.0, 1.0),
+            ),
+            SliderId::WallpaperBoost => (
+                "Vivacità colore",
+                format!(
+                    "{}%",
+                    (self.config.appearance.wallpaper_accent_boost * 100.0).round() as i32
+                ),
+                ((self.config.appearance.wallpaper_accent_boost - 0.80) / 1.00).clamp(0.0, 1.0),
+            ),
+            SliderId::AltTabCardWidth => (
+                "Larghezza card",
+                format!("{} px", self.config.alt_tab.card_width),
+                ((self.config.alt_tab.card_width - 190) as f32 / 90.0).clamp(0.0, 1.0),
+            ),
+            SliderId::AltTabOpacity => (
+                "Opacità",
+                format!("{}%", (self.config.alt_tab.bg_opacity * 100.0).round() as i32),
+                ((self.config.alt_tab.bg_opacity - 0.65) / 0.31).clamp(0.0, 1.0),
+            ),
         }
     }
 
@@ -655,6 +694,18 @@ impl SettingsWindow {
             SliderId::StartOpacity => {
                 self.config.start_menu.bg_opacity = 0.75 + t * 0.21
             }
+            SliderId::NotifDuration => {
+                self.config.top_island.notif_duration_ms = (2500.0 + (t * 15.0).round() * 500.0) as u64
+            }
+            SliderId::WallpaperBoost => {
+                self.config.appearance.wallpaper_accent_boost = 0.80 + (t * 20.0).round() * 0.05
+            }
+            SliderId::AltTabCardWidth => {
+                self.config.alt_tab.card_width = (190.0 + t * 90.0).round() as i32
+            }
+            SliderId::AltTabOpacity => {
+                self.config.alt_tab.bg_opacity = 0.65 + t * 0.31
+            }
         }
         self.notify_owner(false);
         self.render();
@@ -682,7 +733,11 @@ impl SettingsWindow {
                 SliderId::DockOpacity,
                 SliderId::HideDelay,
             ],
-            SettingsTab::Pillola => vec![SliderId::TopHeight, SliderId::TopOpacity],
+            SettingsTab::Pillola => vec![
+                SliderId::TopHeight,
+                SliderId::TopOpacity,
+                SliderId::NotifDuration,
+            ],
             SettingsTab::Start => vec![
                 SliderId::StartWidth,
                 SliderId::StartHeight,
@@ -700,6 +755,9 @@ impl SettingsWindow {
                 SliderId::NoteHeight,
                 SliderId::NoteFont,
                 SliderId::NoteOpacity,
+                SliderId::WallpaperBoost,
+                SliderId::AltTabCardWidth,
+                SliderId::AltTabOpacity,
             ],
             SettingsTab::Sistema => Vec::new(),
         }
@@ -1098,6 +1156,40 @@ impl SettingsWindow {
                         return;
                     }
                 }
+                // Windows Notifications toggles (1268, 1316, 1364)
+                for (i, row_y) in [(0, 1268.0), (1, 1316.0), (2, 1364.0)] {
+                    if hit_toggle(row_y) {
+                        match i {
+                            0 => {
+                                self.config.top_island.show_win_notifications =
+                                    !self.config.top_island.show_win_notifications
+                            }
+                            1 => {
+                                self.config.top_island.notif_show_body =
+                                    !self.config.top_island.notif_show_body
+                            }
+                            _ => {
+                                self.config.top_island.notif_hide_native_toast =
+                                    !self.config.top_island.notif_hide_native_toast
+                            }
+                        }
+                        self.notify_owner(true);
+                        self.render();
+                        return;
+                    }
+                }
+                // Test notification button (1476)
+                if Self::in_rect(Self::seg_btn_rect(1476.0, 1, 0), fx, cy) {
+                    unsafe {
+                        let _ = PostMessageW(
+                            self.owner_hwnd,
+                            WM_SETTINGS_TEST_NOTIF,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    return;
+                }
             }
             SettingsTab::Start => {
                 // Main Start toggles (14, 62, 110)
@@ -1348,6 +1440,7 @@ impl SettingsWindow {
                 for (i, &color) in AccentColor::ALL.iter().enumerate() {
                     if Self::in_rect(Self::swatch_rect(i), fx, cy) {
                         self.config.appearance.accent_color = color;
+                        self.config.appearance.wallpaper_accent_enabled = false;
                         self.notify_owner(true);
                         self.render();
                         return;
@@ -1384,6 +1477,76 @@ impl SettingsWindow {
                             }
                             _ => self.config.sticky_note.locked = !self.config.sticky_note.locked,
                         }
+                        self.notify_owner(true);
+                        self.render();
+                        return;
+                    }
+                }
+                // Wallpaper Dynamic Accent toggles (1854, 1902)
+                for (i, row_y) in [(0, 1854.0), (1, 1902.0)] {
+                    if hit_toggle(row_y) {
+                        match i {
+                            0 => {
+                                self.config.appearance.wallpaper_accent_enabled =
+                                    !self.config.appearance.wallpaper_accent_enabled
+                            }
+                            _ => {
+                                self.config.appearance.wallpaper_accent_auto_refresh =
+                                    !self.config.appearance.wallpaper_accent_auto_refresh
+                            }
+                        }
+                        self.notify_owner(true);
+                        self.render();
+                        return;
+                    }
+                }
+                // Refresh wallpaper accent now button (2012)
+                if Self::in_rect(Self::seg_btn_rect(2012.0, 1, 0), fx, cy) {
+                    self.config.appearance.wallpaper_accent_enabled = true;
+                    self.notify_owner(true);
+                    unsafe {
+                        let _ = PostMessageW(
+                            self.owner_hwnd,
+                            WM_SETTINGS_REFRESH_WALLPAPER,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    self.render();
+                    return;
+                }
+                // Alt+Tab Glass toggles (2100, 2148, 2196)
+                for (i, row_y) in [(0, 2100.0), (1, 2148.0), (2, 2196.0)] {
+                    if hit_toggle(row_y) {
+                        match i {
+                            0 => self.config.alt_tab.enabled = !self.config.alt_tab.enabled,
+                            1 => {
+                                self.config.alt_tab.live_previews =
+                                    !self.config.alt_tab.live_previews
+                            }
+                            _ => {
+                                self.config.alt_tab.show_close_btn =
+                                    !self.config.alt_tab.show_close_btn
+                            }
+                        }
+                        self.notify_owner(true);
+                        self.render();
+                        return;
+                    }
+                }
+                // Alt+Tab grid columns (2272)
+                for (i, cols) in [(0, 3usize), (1, 4), (2, 5)] {
+                    if Self::in_rect(Self::seg_btn_rect(2272.0, 3, i), fx, cy) {
+                        self.config.alt_tab.max_columns = cols;
+                        self.notify_owner(true);
+                        self.render();
+                        return;
+                    }
+                }
+                // Alt+Tab background style (2462)
+                for (i, &style) in BackgroundStyle::ALL.iter().enumerate() {
+                    if Self::in_rect(Self::bg_style_rect(2462.0, i), fx, cy) {
+                        self.config.alt_tab.bg_style = style;
                         self.notify_owner(true);
                         self.render();
                         return;
@@ -1492,7 +1655,7 @@ impl SettingsWindow {
         let radius = 22.0;
         let base_y = oy + CONTENT_TOP_OFF - scroll;
 
-        let (ar, ag, ab) = self.config.appearance.accent_color.rgb();
+        let (ar, ag, ab) = self.config.appearance.effective_accent().rgb();
         let accent_is_light = (0.299 * ar + 0.587 * ag + 0.114 * ab) > 0.62;
 
         unsafe {
@@ -2337,6 +2500,32 @@ impl SettingsWindow {
                         self.config.top_island.bg_style
                     };
                     draw_bg_picker(1094.0, top_active_swatch);
+
+                    // Card 6: Notifiche Windows nella Pillola
+                    draw_card(1242.0, 1526.0);
+                    draw_section("Notifiche Windows", 1250.0);
+                    draw_toggle_row(
+                        false,
+                        1268.0,
+                        "Mostra notifiche nella Pillola",
+                        "Intercetta i toast di Windows 11",
+                        self.config.top_island.show_win_notifications,
+                    );
+                    draw_toggle_row(
+                        true,
+                        1316.0,
+                        "Mostra anteprima testo",
+                        "",
+                        self.config.top_island.notif_show_body,
+                    );
+                    draw_toggle_row(
+                        true,
+                        1364.0,
+                        "Nascondi toast nativo Windows",
+                        "",
+                        self.config.top_island.notif_hide_native_toast,
+                    );
+                    draw_seg_row(1476.0, &[("Invia notifica di test nella Pillola", false)]);
                 }
                 SettingsTab::Start => {
                     // Card 1: Generale Start
@@ -2842,6 +3031,62 @@ impl SettingsWindow {
                         "",
                         self.config.sticky_note.locked,
                     );
+
+                    // Card 9: Accento dinamico dal Wallpaper (Material You)
+                    draw_card(1828.0, 2062.0);
+                    draw_section("Accento dinamico (Wallpaper)", 1836.0);
+                    draw_toggle_row(
+                        false,
+                        1854.0,
+                        "Colore accento dallo sfondo",
+                        "Estrae il colore dominante stile Material You",
+                        self.config.appearance.wallpaper_accent_enabled,
+                    );
+                    draw_toggle_row(
+                        true,
+                        1902.0,
+                        "Aggiornamento automatico",
+                        "",
+                        self.config.appearance.wallpaper_accent_auto_refresh,
+                    );
+                    draw_seg_row(2012.0, &[("Aggiorna colore dallo sfondo ora", false)]);
+
+                    // Card 10: Alt+Tab in Vetro (DWM)
+                    draw_card(2074.0, 2616.0);
+                    draw_section("Alt+Tab in vetro (DWM)", 2082.0);
+                    draw_toggle_row(
+                        false,
+                        2100.0,
+                        "Attiva Alt+Tab Glass",
+                        "Sostituisce Alt+Tab con griglia Liquid Glass",
+                        self.config.alt_tab.enabled,
+                    );
+                    draw_toggle_row(
+                        true,
+                        2148.0,
+                        "Anteprime live DWM",
+                        "",
+                        self.config.alt_tab.live_previews,
+                    );
+                    draw_toggle_row(
+                        true,
+                        2196.0,
+                        "Pulsante chiudi (×) sulle card",
+                        "",
+                        self.config.alt_tab.show_close_btn,
+                    );
+                    draw_section("Colonne griglia", 2248.0);
+                    let ac = self.config.alt_tab.max_columns;
+                    draw_seg_row(
+                        2272.0,
+                        &[
+                            ("3 colonne", ac == 3),
+                            ("4 colonne", ac == 4),
+                            ("5 colonne", ac == 5),
+                        ],
+                    );
+                    draw_section("Sfondo Alt+Tab", 2438.0);
+                    draw_bg_picker(2462.0, self.config.alt_tab.bg_style);
                 }
                 SettingsTab::Sistema => {
                     draw_card(4.0, 180.0);

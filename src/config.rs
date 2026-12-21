@@ -1,6 +1,25 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Packed `0x00RRGGBB` dynamic Material You accent extracted from the active Windows wallpaper.
+static WALLPAPER_ACCENT_RGB: AtomicU32 = AtomicU32::new(0x006CA8FF);
+
+pub fn set_wallpaper_accent_rgb(r: f32, g: f32, b: f32) {
+    let ri = (r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let gi = (g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let bi = (b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    WALLPAPER_ACCENT_RGB.store((ri << 16) | (gi << 8) | bi, Ordering::Relaxed);
+}
+
+pub fn get_wallpaper_accent_rgb() -> (f32, f32, f32) {
+    let packed = WALLPAPER_ACCENT_RGB.load(Ordering::Relaxed);
+    let r = ((packed >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((packed >> 8) & 0xFF) as f32 / 255.0;
+    let b = (packed & 0xFF) as f32 / 255.0;
+    (r, g, b)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PinnedApp {
@@ -235,6 +254,7 @@ pub enum AccentColor {
     Emerald,
     Amber,
     Rose,
+    Wallpaper,
 }
 
 impl Default for AccentColor {
@@ -261,6 +281,7 @@ impl AccentColor {
             AccentColor::Emerald => (0.24, 0.89, 0.62),
             AccentColor::Amber => (1.00, 0.72, 0.30),
             AccentColor::Rose => (1.00, 0.42, 0.62),
+            AccentColor::Wallpaper => get_wallpaper_accent_rgb(),
         }
     }
 }
@@ -456,9 +477,27 @@ pub struct AppearanceConfig {
     #[serde(default)]
     pub accent_color: AccentColor,
     #[serde(default)]
+    pub wallpaper_accent_enabled: bool,
+    #[serde(default = "default_wallpaper_boost")]
+    pub wallpaper_accent_boost: f32,
+    #[serde(default = "default_true")]
+    pub wallpaper_accent_auto_refresh: bool,
+    #[serde(default)]
     pub bg_style: BackgroundStyle,
     #[serde(default)]
     pub bg_style_end: Option<BackgroundStyle>,
+}
+
+impl AppearanceConfig {
+    /// Returns `AccentColor::Wallpaper` when dynamic Material You accent is enabled,
+    /// otherwise the manually chosen global accent color.
+    pub fn effective_accent(&self) -> AccentColor {
+        if self.wallpaper_accent_enabled {
+            AccentColor::Wallpaper
+        } else {
+            self.accent_color
+        }
+    }
 }
 
 impl Default for AppearanceConfig {
@@ -492,6 +531,9 @@ impl Default for AppearanceConfig {
             radial_menu_enabled: true,
             show_top_island: true,
             accent_color: AccentColor::Ice,
+            wallpaper_accent_enabled: false,
+            wallpaper_accent_boost: default_wallpaper_boost(),
+            wallpaper_accent_auto_refresh: true,
             bg_style: BackgroundStyle::Obsidian,
             bg_style_end: None,
         }
@@ -614,6 +656,14 @@ pub struct TopIslandConfig {
     pub timer_sound: bool,
     #[serde(default = "default_timer_presets")]
     pub timer_presets: [u32; 3],
+    #[serde(default = "default_true")]
+    pub show_win_notifications: bool,
+    #[serde(default = "default_true")]
+    pub notif_show_body: bool,
+    #[serde(default = "default_notif_duration_ms")]
+    pub notif_duration_ms: u64,
+    #[serde(default)]
+    pub notif_hide_native_toast: bool,
 }
 
 impl Default for TopIslandConfig {
@@ -640,6 +690,10 @@ impl Default for TopIslandConfig {
             show_timer_btn: true,
             timer_sound: true,
             timer_presets: default_timer_presets(),
+            show_win_notifications: true,
+            notif_show_body: true,
+            notif_duration_ms: default_notif_duration_ms(),
+            notif_hide_native_toast: false,
         }
     }
 }
@@ -946,6 +1000,41 @@ impl Default for StartMenuConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AltTabConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub live_previews: bool,
+    #[serde(default = "default_true")]
+    pub show_close_btn: bool,
+    #[serde(default = "default_alt_tab_cols")]
+    pub max_columns: usize,
+    #[serde(default = "default_alt_tab_card_w")]
+    pub card_width: i32,
+    #[serde(default = "default_alt_tab_opacity")]
+    pub bg_opacity: f32,
+    #[serde(default)]
+    pub bg_style: BackgroundStyle,
+    #[serde(default)]
+    pub bg_style_end: Option<BackgroundStyle>,
+}
+
+impl Default for AltTabConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            live_previews: true,
+            show_close_btn: true,
+            max_columns: default_alt_tab_cols(),
+            card_width: default_alt_tab_card_w(),
+            bg_opacity: default_alt_tab_opacity(),
+            bg_style: BackgroundStyle::Obsidian,
+            bg_style_end: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DockConfig {
     #[serde(default)]
     pub appearance: AppearanceConfig,
@@ -961,6 +1050,8 @@ pub struct DockConfig {
     pub sticky_note: StickyNoteConfig,
     #[serde(default)]
     pub start_menu: StartMenuConfig,
+    #[serde(default)]
+    pub alt_tab: AltTabConfig,
     #[serde(default)]
     pub pinned: Vec<PinnedApp>,
 }
@@ -1045,6 +1136,21 @@ fn default_start_h() -> i32 {
 }
 fn default_start_cols() -> usize {
     5
+}
+fn default_wallpaper_boost() -> f32 {
+    1.25
+}
+fn default_notif_duration_ms() -> u64 {
+    4800
+}
+fn default_alt_tab_cols() -> usize {
+    4
+}
+fn default_alt_tab_card_w() -> i32 {
+    236
+}
+fn default_alt_tab_opacity() -> f32 {
+    0.88
 }
 
 impl DockConfig {
@@ -1149,6 +1255,7 @@ impl DockConfig {
             music_card: MusicCardConfig::default(),
             sticky_note: StickyNoteConfig::default(),
             start_menu: StartMenuConfig::default(),
+            alt_tab: AltTabConfig::default(),
             pinned,
         }
     }

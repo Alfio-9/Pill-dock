@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod alt_tab;
 mod audio_mixer;
 mod audio_viz;
 mod calendar;
@@ -26,7 +27,9 @@ mod tooltip;
 mod top_island;
 mod tray;
 mod tray_apps;
+mod wallpaper_accent;
 mod weather_popup;
+mod win_notifications;
 mod window_border;
 mod windows_tracker;
 

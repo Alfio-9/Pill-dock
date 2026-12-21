@@ -1,3 +1,6 @@
+use crate::alt_tab::{
+    AltTabWindow, WM_ALT_TAB_CANCEL, WM_ALT_TAB_COMMIT, WM_ALT_TAB_DIR, WM_ALT_TAB_STEP,
+};
 use crate::audio_viz::{AudioVisualizer, AudioVizSnapshot};
 use crate::calendar::CalendarWindow;
 use crate::config::{
@@ -24,7 +27,9 @@ use crate::music_card::{
 use crate::osd::OsdWindow;
 use crate::preview::PreviewWindow;
 use crate::radial_menu::{RadialMenuWindow, WM_OPEN_RADIAL, WM_RADIAL_CMD};
-use crate::settings::{SettingsWindow, WM_SETTINGS_CHANGED};
+use crate::settings::{
+    SettingsWindow, WM_SETTINGS_CHANGED, WM_SETTINGS_REFRESH_WALLPAPER, WM_SETTINGS_TEST_NOTIF,
+};
 use crate::start_menu::{open_native_windows_start, StartMenuWindow, WM_TOGGLE_START};
 use crate::taskbar::TaskbarGuard;
 use crate::tooltip::TooltipWindow;
@@ -34,6 +39,8 @@ use crate::tray::{
     CMD_TRAY_RELOAD, CMD_TRAY_SETTINGS, CMD_TRAY_SMART, CMD_TRAY_TOGGLE_MAGNIFICATION,
     CMD_TRAY_TOGGLE_MUSIC, CMD_TRAY_TOGGLE_NATIVE_TASKBAR, WM_TRAYICON,
 };
+use crate::wallpaper_accent::WallpaperAccentWatcher;
+use crate::win_notifications::{format_notification_banner, WinNotificationWatcher};
 use crate::window_border::WindowBorder;
 use crate::windows_tracker::{
     activate_or_toggle_item, build_dock_items, close_item_windows, cycle_item_window,
@@ -76,8 +83,9 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, ReleaseCapture, SendInput, SetCapture, TrackMouseEvent,
     UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT,
-    MOD_CONTROL, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_RWIN,
-    VK_SPACE,
+    MOD_CONTROL, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_CONTROL, VK_DOWN,
+    VK_ESCAPE, VK_LEFT, VK_LMENU, VK_LWIN, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_SPACE,
+    VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, IShellLinkW, ShellLink, HDROP,
@@ -107,6 +115,9 @@ static DOCK_BUSY: AtomicBool = AtomicBool::new(false);
 static HOOK_DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_RADIAL_ENABLED: AtomicBool = AtomicBool::new(false);
 static HOOK_INTERCEPT_WIN: AtomicBool = AtomicBool::new(false);
+static HOOK_ALT_TAB_ENABLED: AtomicBool = AtomicBool::new(false);
+static HOOK_ALT_TAB_OPEN: AtomicBool = AtomicBool::new(false);
+static HOOK_GAME_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SUPPRESS_NEXT_RBUTTONUP: AtomicBool = AtomicBool::new(false);
 static WIN_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_COMBO_USED: AtomicBool = AtomicBool::new(false);
@@ -199,6 +210,9 @@ pub struct DockApp {
     radial_menu: Option<Box<RadialMenuWindow>>,
     window_border: Option<WindowBorder>,
     focus_dimmer: Option<FocusDimmer>,
+    alt_tab: Option<Box<AltTabWindow>>,
+    wallpaper_watcher: WallpaperAccentWatcher,
+    notif_watcher: WinNotificationWatcher,
     win_event_hooks: Vec<HWINEVENTHOOK>,
     mouse_hook: Option<HHOOK>,
     kbd_hook: Option<HHOOK>,
@@ -334,6 +348,9 @@ impl DockApp {
             radial_menu: None,
             window_border: None,
             focus_dimmer: None,
+            alt_tab: None,
+            wallpaper_watcher: WallpaperAccentWatcher::new(),
+            notif_watcher: WinNotificationWatcher::new(),
             win_event_hooks: Vec::new(),
             mouse_hook: None,
             kbd_hook: None,
@@ -483,6 +500,7 @@ impl DockApp {
             .ok();
             app.window_border = WindowBorder::new(hinstance, shared_rt.clone()).ok();
             app.focus_dimmer = FocusDimmer::new(hinstance).ok();
+            app.alt_tab = AltTabWindow::new(hinstance, app.d2d_factory.clone(), &dwrite).ok();
             app.launcher = LauncherWindow::new(
                 hinstance,
                 app.d2d_factory.clone(),
@@ -490,6 +508,13 @@ impl DockApp {
                 dwrite,
             )
             .ok();
+
+            // Initialize dynamic Material You accent immediately if enabled
+            app.wallpaper_watcher.poll(
+                app.config.appearance.wallpaper_accent_enabled,
+                true,
+                app.config.appearance.wallpaper_accent_boost,
+            );
 
             app.tray = Some(TrayIcon::add(hwnd));
             app.refresh_items();
@@ -562,7 +587,7 @@ impl DockApp {
                 - self.config.appearance.bottom_margin
                 - 14;
             let cfg = self.config.start_menu.clone();
-            let accent = self.config.appearance.accent_color;
+            let accent = self.config.appearance.effective_accent();
             let pinned = self.config.pinned.clone();
             let mon = self.monitor_rect;
             if let Some(sm) = &mut self.start_menu {
@@ -633,6 +658,9 @@ impl DockApp {
         }
         if let Some(fd) = &self.focus_dimmer {
             v.push(fd.hwnd);
+        }
+        if let Some(at) = &self.alt_tab {
+            v.push(at.hwnd);
         }
         v
     }
@@ -1578,7 +1606,7 @@ impl DockApp {
         // 1. Wheel over Music Pill -> adjust system volume & show OSD
         if self.is_in_music_region(cx, cy) {
             let steps = if delta > 0 { 1 } else { -1 };
-            let accent = self.config.appearance.accent_color;
+            let accent = self.config.appearance.effective_accent();
             if let Some(osd) = &mut self.osd {
                 osd.adjust_volume(
                     steps,
@@ -2262,7 +2290,7 @@ impl DockApp {
             }
 
             // 4b. Liquid Specular Cursor Glow (tinted with global accent color)
-            let (acc_r, acc_g, acc_b) = self.config.appearance.accent_color.rgb();
+            let (acc_r, acc_g, acc_b) = self.config.appearance.effective_accent().rgb();
             // 4c. Subtle reactive audio beat aura along the Dock pill edge
             if self.config.appearance.audio_visualizer_enabled && self.viz_snap.active {
                 let scaled_e =
@@ -3020,6 +3048,7 @@ impl DockApp {
             self.config.start_menu.use_custom_start && self.config.start_menu.intercept_win_key,
             Ordering::Relaxed,
         );
+        HOOK_ALT_TAB_ENABLED.store(self.config.alt_tab.enabled, Ordering::Relaxed);
     }
 
     fn cleanup_hooks(&mut self) {
@@ -3112,13 +3141,64 @@ unsafe extern "system" fn win_key_hook(
 ) -> LRESULT {
     let dock_hwnd_raw = HOOK_DOCK_HWND.load(Ordering::Acquire);
     if code >= 0 && dock_hwnd_raw != 0 {
-        if HOOK_INTERCEPT_WIN.load(Ordering::Relaxed) {
-            let dock_hwnd = HWND(dock_hwnd_raw as *mut std::ffi::c_void);
-            let kbd = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            let injected = (kbd.flags.0 & 0x10) != 0;
-            if !injected {
-                let msg = wparam.0 as u32;
-                let vk = kbd.vkCode as u16;
+        let dock_hwnd = HWND(dock_hwnd_raw as *mut std::ffi::c_void);
+        let kbd = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let injected = (kbd.flags.0 & 0x10) != 0;
+        if !injected {
+            let msg = wparam.0 as u32;
+            let vk = kbd.vkCode as u16;
+
+            // 1. Alt+Tab Glass Switcher interception (skipped in fullscreen games)
+            if HOOK_ALT_TAB_ENABLED.load(Ordering::Relaxed)
+                && !HOOK_GAME_ACTIVE.load(Ordering::Relaxed)
+            {
+                let alt_down = (kbd.flags.0 & 0x20) != 0; // LLKHF_ALTDOWN
+                let is_open = HOOK_ALT_TAB_OPEN.load(Ordering::Acquire);
+
+                if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && vk == VK_TAB.0 && alt_down {
+                    let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    HOOK_ALT_TAB_OPEN.store(true, Ordering::Release);
+                    let _ = PostMessageW(
+                        dock_hwnd,
+                        WM_ALT_TAB_STEP,
+                        WPARAM(if shift { 1 } else { 0 }),
+                        LPARAM(0),
+                    );
+                    return LRESULT(1);
+                }
+
+                if is_open {
+                    if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
+                        && (vk == VK_LMENU.0 || vk == VK_RMENU.0)
+                    {
+                        HOOK_ALT_TAB_OPEN.store(false, Ordering::Release);
+                        let _ = PostMessageW(dock_hwnd, WM_ALT_TAB_COMMIT, WPARAM(0), LPARAM(0));
+                    } else if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && vk == VK_ESCAPE.0 {
+                        HOOK_ALT_TAB_OPEN.store(false, Ordering::Release);
+                        let _ = PostMessageW(dock_hwnd, WM_ALT_TAB_CANCEL, WPARAM(0), LPARAM(0));
+                        return LRESULT(1);
+                    } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                        let dir = if vk == VK_LEFT.0 {
+                            Some(1usize)
+                        } else if vk == VK_RIGHT.0 {
+                            Some(2usize)
+                        } else if vk == VK_UP.0 {
+                            Some(3usize)
+                        } else if vk == VK_DOWN.0 {
+                            Some(4usize)
+                        } else {
+                            None
+                        };
+                        if let Some(d) = dir {
+                            let _ = PostMessageW(dock_hwnd, WM_ALT_TAB_DIR, WPARAM(d), LPARAM(0));
+                            return LRESULT(1);
+                        }
+                    }
+                }
+            }
+
+            // 2. Windows key interception for PillStart
+            if HOOK_INTERCEPT_WIN.load(Ordering::Relaxed) {
                 let is_win = vk == VK_LWIN.0 || vk == VK_RWIN.0;
                 if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                     if is_win {
@@ -3192,7 +3272,7 @@ unsafe extern "system" fn win_event_proc(
             return;
         }
         if hwnd == GetForegroundWindow() {
-            let accent = app.config.appearance.accent_color;
+            let accent = app.config.appearance.effective_accent();
             let mon = app.monitor_rect;
             if let Some(wb) = &mut app.window_border {
                 wb.on_target_moved(hwnd, accent, mon);
@@ -3203,7 +3283,7 @@ unsafe extern "system" fn win_event_proc(
         || event == EVENT_SYSTEM_MINIMIZEEND
     {
         let ignore = app.ignore_hwnds();
-        let accent = app.config.appearance.accent_color;
+        let accent = app.config.appearance.effective_accent();
         let thick = app.config.appearance.border_thickness;
         let glow = app.config.appearance.border_glow;
         let aurora = app.config.appearance.border_aurora;
@@ -3250,14 +3330,47 @@ unsafe extern "system" fn dock_wnd_proc(
                     app.taskbar_guard.enforce();
                     app.refresh_items();
                     app.update_auto_hide_state();
-                    let accent = app.config.appearance.accent_color;
+                    // Poll dynamic Material You wallpaper accent (checks file mtime every ~4s)
+                    if app.wallpaper_watcher.poll(
+                        app.config.appearance.wallpaper_accent_enabled,
+                        app.config.appearance.wallpaper_accent_auto_refresh,
+                        app.config.appearance.wallpaper_accent_boost,
+                    ) {
+                        app.render();
+                    }
+                    let accent = app.config.appearance.effective_accent();
+                    let ignore = app.ignore_hwnds();
+                    let mon = app.monitor_rect;
+                    let game_on = app.config.behavior.hide_on_fullscreen
+                        && is_game_active(&ignore, mon);
+                    HOOK_GAME_ACTIVE.store(game_on, Ordering::Relaxed);
+                    if let Some(at) = &app.alt_tab {
+                        HOOK_ALT_TAB_OPEN.store(at.is_visible(), Ordering::Release);
+                    }
+                    // Poll native Windows toast notifications for the Top Island
+                    if let Some(notif) = app.notif_watcher.poll(
+                        app.config.top_island.enabled
+                            && app.config.top_island.show_win_notifications
+                            && !game_on,
+                        app.config.top_island.notif_hide_native_toast,
+                    ) {
+                        let banner = format_notification_banner(
+                            &notif,
+                            app.config.top_island.notif_show_body,
+                        );
+                        if let Some(ti) = &mut app.top_island {
+                            ti.show_notification(
+                                banner,
+                                app.config.top_island.notif_duration_ms,
+                                accent,
+                            );
+                        }
+                    }
                     let mut muted = false;
                     if let Some(osd) = &mut app.osd {
                         osd.poll(app.config.appearance.show_osd, accent, app.monitor_rect);
                         muted = osd.is_muted();
                     }
-                    let ignore = app.ignore_hwnds();
-                    let mon = app.monitor_rect;
                     let cc_open = app
                         .control_center
                         .as_ref()
@@ -3434,7 +3547,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     }
                 }
                 MUSIC_CMD_VOL_UP => {
-                    let accent = app.config.appearance.accent_color;
+                    let accent = app.config.appearance.effective_accent();
                     if let Some(osd) = &mut app.osd {
                         osd.adjust_volume(
                             1,
@@ -3445,7 +3558,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     }
                 }
                 MUSIC_CMD_VOL_DOWN => {
-                    let accent = app.config.appearance.accent_color;
+                    let accent = app.config.appearance.effective_accent();
                     if let Some(osd) = &mut app.osd {
                         osd.adjust_volume(
                             -1,
@@ -3492,7 +3605,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     );
                 }
                 let _ = app.config.save();
-                let accent = app.config.appearance.accent_color;
+                let accent = app.config.appearance.effective_accent();
                 if let Some(sn) = &mut app.sticky_note {
                     sn.sync(
                         &app.config.sticky_note,
@@ -3520,7 +3633,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     if let Some(tp) = &mut app.timer_popup {
                         tp.hide();
                     }
-                    let accent = app.config.appearance.accent_color;
+                    let accent = app.config.appearance.effective_accent();
                     let bg_style = app.config.top_island.bg_style;
                     let bg_style_end = app.config.top_island.bg_style_end;
                     let bg_opacity = app.config.top_island.bg_opacity;
@@ -3555,7 +3668,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     if let Some(tp) = &mut app.timer_popup {
                         tp.hide();
                     }
-                    let accent = app.config.appearance.accent_color;
+                    let accent = app.config.appearance.effective_accent();
                     let bg_style = app.config.top_island.bg_style;
                     let bg_style_end = app.config.top_island.bg_style_end;
                     let bg_opacity = app.config.top_island.bg_opacity;
@@ -3590,7 +3703,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     if let Some(tp) = &mut app.timer_popup {
                         tp.hide();
                     }
-                    let accent = app.config.appearance.accent_color;
+                    let accent = app.config.appearance.effective_accent();
                     let bg_style = app.config.top_island.bg_style;
                     let bg_style_end = app.config.top_island.bg_style_end;
                     let bg_opacity = app.config.top_island.bg_opacity;
@@ -3631,7 +3744,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     if let Some(wp) = &mut app.weather_popup {
                         wp.hide();
                     }
-                    let accent = app.config.appearance.accent_color;
+                    let accent = app.config.appearance.effective_accent();
                     let bg_style = app.config.top_island.bg_style;
                     let bg_style_end = app.config.top_island.bg_style_end;
                     let bg_opacity = app.config.top_island.bg_opacity;
@@ -3671,19 +3784,19 @@ unsafe extern "system" fn dock_wnd_proc(
                     }
                 }
                 TOP_CMD_VOL_UP => {
-                    let accent = app.config.appearance.accent_color;
+                    let accent = app.config.appearance.effective_accent();
                     if let Some(osd) = &mut app.osd {
                         osd.adjust_volume(1, app.config.appearance.show_osd, accent, app.monitor_rect);
                     }
                 }
                 TOP_CMD_VOL_DOWN => {
-                    let accent = app.config.appearance.accent_color;
+                    let accent = app.config.appearance.effective_accent();
                     if let Some(osd) = &mut app.osd {
                         osd.adjust_volume(-1, app.config.appearance.show_osd, accent, app.monitor_rect);
                     }
                 }
                 TOP_CMD_TOGGLE_MUTE => {
-                    let accent = app.config.appearance.accent_color;
+                    let accent = app.config.appearance.effective_accent();
                     if let Some(osd) = &mut app.osd {
                         osd.toggle_mute(app.config.appearance.show_osd, accent, app.monitor_rect);
                     }
@@ -3705,6 +3818,11 @@ unsafe extern "system" fn dock_wnd_proc(
                     new_cfg.music_card.position == MusicPosition::Floating;
                 app.config = new_cfg;
                 app.sync_hook_flags();
+                app.wallpaper_watcher.poll(
+                    app.config.appearance.wallpaper_accent_enabled,
+                    app.config.appearance.wallpaper_accent_auto_refresh,
+                    app.config.appearance.wallpaper_accent_boost,
+                );
                 app.taskbar_guard
                     .set_hidden(app.config.behavior.hide_native_taskbar);
 
@@ -3742,7 +3860,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 }
                 let ignore = app.ignore_hwnds();
                 let enabled = app.config.appearance.active_window_border;
-                let accent = app.config.appearance.accent_color;
+                let accent = app.config.appearance.effective_accent();
                 let mon = app.monitor_rect;
                 let muted = app.osd.as_ref().map(|o| o.is_muted()).unwrap_or(false);
                 app.audio_viz
@@ -3799,7 +3917,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 let cx = wparam.0 as i32;
                 let cy = lparam.0 as i32;
                 let slices = app.config.radial_menu.slices.clone();
-                let accent = app.config.appearance.accent_color;
+                let accent = app.config.appearance.effective_accent();
                 let bg_style = app.config.appearance.bg_style;
                 let bg_opacity = app.config.appearance.bg_opacity;
                 if let Some(rm) = &mut app.radial_menu {
@@ -3820,7 +3938,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         RadialAction::NextTrack => app.media.send(MediaCommand::Next),
                         RadialAction::PrevTrack => app.media.send(MediaCommand::Previous),
                         RadialAction::MuteAudio => {
-                            let accent = app.config.appearance.accent_color;
+                            let accent = app.config.appearance.effective_accent();
                             if let Some(osd) = &mut app.osd {
                                 osd.toggle_mute(
                                     app.config.appearance.show_osd,
@@ -3830,7 +3948,7 @@ unsafe extern "system" fn dock_wnd_proc(
                             }
                         }
                         RadialAction::ControlCenter => {
-                            let accent = app.config.appearance.accent_color;
+                            let accent = app.config.appearance.effective_accent();
                             let bg_style = app.config.top_island.bg_style;
                             let bg_style_end = app.config.top_island.bg_style_end;
                             let bg_opacity = app.config.top_island.bg_opacity;
@@ -3874,6 +3992,66 @@ unsafe extern "system" fn dock_wnd_proc(
                         }
                         RadialAction::TaskManager => launch_app("taskmgr.exe", ""),
                     }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGS_TEST_NOTIF => {
+            let accent = app.config.appearance.effective_accent();
+            if let Some(ti) = &mut app.top_island {
+                let text = if app.config.top_island.notif_show_body {
+                    "PillDock · Notifica di test · Le notifiche di Windows appaiono qui!".to_string()
+                } else {
+                    "PillDock · Notifica di test".to_string()
+                };
+                ti.show_notification(text, app.config.top_island.notif_duration_ms, accent);
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGS_REFRESH_WALLPAPER => {
+            app.wallpaper_watcher
+                .force_refresh(app.config.appearance.wallpaper_accent_boost);
+            app.render();
+            if let Some(st) = &mut app.settings {
+                st.render_now();
+            }
+            LRESULT(0)
+        }
+        WM_ALT_TAB_STEP => {
+            let reverse = wparam.0 != 0;
+            app.monitor_rect = primary_monitor_rect();
+            let ignore = app.ignore_hwnds();
+            let accent = app.config.appearance.effective_accent();
+            let cfg = app.config.alt_tab.clone();
+            let mon = app.monitor_rect;
+            if let Some(at) = &mut app.alt_tab {
+                at.step(reverse, &cfg, accent, &ignore, mon);
+                HOOK_ALT_TAB_OPEN.store(at.is_visible(), Ordering::Release);
+            }
+            LRESULT(0)
+        }
+        WM_ALT_TAB_COMMIT => {
+            if let Some(at) = &mut app.alt_tab {
+                at.commit();
+                HOOK_ALT_TAB_OPEN.store(false, Ordering::Release);
+            }
+            LRESULT(0)
+        }
+        WM_ALT_TAB_CANCEL => {
+            if let Some(at) = &mut app.alt_tab {
+                at.cancel();
+                HOOK_ALT_TAB_OPEN.store(false, Ordering::Release);
+            }
+            LRESULT(0)
+        }
+        WM_ALT_TAB_DIR => {
+            if let Some(at) = &mut app.alt_tab {
+                match wparam.0 {
+                    1 => at.move_selection(-1, 0),
+                    2 => at.move_selection(1, 0),
+                    3 => at.move_selection(0, -1),
+                    4 => at.move_selection(0, 1),
+                    _ => {}
                 }
             }
             LRESULT(0)
