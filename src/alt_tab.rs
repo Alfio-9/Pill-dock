@@ -33,13 +33,17 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, IsIconic, LoadCursorW, PostMessageW,
-    RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_HAND, LWA_ALPHA,
-    SC_CLOSE, SWP_NOACTIVATE, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_SYSCOMMAND, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowThreadProcessId, IsIconic, LoadCursorW, PostMessageW, RegisterClassW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SwitchToThisWindow, CREATESTRUCTW, GWL_EXSTYLE, GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST,
+    IDC_HAND, LWA_ALPHA, SC_CLOSE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
+    SW_SHOW, WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT,
+    WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_ALT_TAB_STEP: u32 = WM_APP + 60;
@@ -55,6 +59,7 @@ const CLOSE_BTN_SIZE: f32 = 18.0;
 const MAX_CARDS: usize = 12;
 
 static ALT_TAB_BUSY: AtomicBool = AtomicBool::new(false);
+pub static ALT_TAB_OPEN: AtomicBool = AtomicBool::new(false);
 
 struct AltTabBusyGuard;
 impl AltTabBusyGuard {
@@ -190,7 +195,7 @@ impl AltTabWindow {
 
             let ptr = &mut *win as *mut AltTabWindow as *mut std::ffi::c_void;
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 class_name,
                 w!(""),
                 WS_POPUP,
@@ -218,6 +223,7 @@ impl AltTabWindow {
         Ok(win)
     }
 
+    #[allow(dead_code)]
     pub fn is_visible(&self) -> bool {
         self.visible
     }
@@ -241,22 +247,16 @@ impl AltTabWindow {
 
         if !self.visible {
             let mut running = enumerate_running_windows(ignore_hwnds);
+            order_windows_for_alt_tab(&mut running);
             running.truncate(MAX_CARDS);
             if running.is_empty() {
+                ALT_TAB_OPEN.store(false, Ordering::Release);
                 return;
             }
             self.cols = cfg.max_columns.clamp(3, 5);
             self.card_w = cfg.card_width.clamp(190, 280);
             self.card_h = ((self.card_w as f32) * 0.68).round() as i32;
-            self.selected = if running.len() > 1 {
-                if reverse {
-                    running.len() - 1
-                } else {
-                    1
-                }
-            } else {
-                0
-            };
+            self.selected = initial_selection(running.len(), reverse);
             self.rebuild_cards(running);
             self.show_window();
         } else if !self.cards.is_empty() {
@@ -267,6 +267,19 @@ impl AltTabWindow {
                 (self.selected + 1) % n
             };
             self.request_repaint();
+        }
+    }
+
+    /// Safety watchdog called by the periodic timer: if the switcher is visible
+    /// but Alt is no longer physically held (e.g. an elevated window swallowed
+    /// the keyup), commit the selection so the overlay never gets stuck open.
+    pub fn poll_alt_released(&mut self) {
+        if !self.visible {
+            return;
+        }
+        let alt_down = unsafe { (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
+        if !alt_down {
+            self.commit();
         }
     }
 
@@ -288,10 +301,13 @@ impl AltTabWindow {
             return;
         }
         let target = self.cards.get(self.selected).map(|c| c.win.hwnd);
-        self.hide();
+        // Activate target BEFORE hiding our foreground switcher window so
+        // Windows grants foreground + Z-order transfer directly to `target`
+        // instead of falling back to the previously active window.
         if let Some(hwnd) = target {
             activate_window(hwnd);
         }
+        self.hide();
     }
 
     /// Closes the switcher without changing the active window.
@@ -300,6 +316,7 @@ impl AltTabWindow {
     }
 
     pub fn hide(&mut self) {
+        ALT_TAB_OPEN.store(false, Ordering::Release);
         self.unregister_thumbnails();
         self.cards.clear();
         self.bitmap_cache.clear();
@@ -384,9 +401,26 @@ impl AltTabWindow {
                 y,
                 self.width,
                 self.height,
-                SWP_NOACTIVATE,
+                SWP_SHOWWINDOW,
             );
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            // Acquire foreground authority on the switcher window so:
+            // 1. Releasing Alt does not activate the previous app's menu bar.
+            // 2. commit() can transfer foreground + Z-order cleanly to target.
+            let cur_tid = GetCurrentThreadId();
+            let fg = GetForegroundWindow();
+            let fg_tid = if !fg.0.is_null() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let attached = fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let _ = SetForegroundWindow(self.hwnd);
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
         }
         self.visible = true;
 
@@ -1002,12 +1036,101 @@ impl Drop for AltTabWindow {
     }
 }
 
+/// Ensures the currently focused window is at index 0 (even when a topmost
+/// window precedes it in EnumWindows Z-order) so Alt+Tab selects the previous
+/// window at index 1 instead of re-selecting the active one.
+fn order_windows_for_alt_tab(windows: &mut Vec<RunningWindow>) {
+    if let Some(pos) = windows.iter().position(|w| w.is_focused) {
+        if pos > 0 {
+            let focused = windows.remove(pos);
+            windows.insert(0, focused);
+        }
+    }
+}
+
+fn initial_selection(count: usize, reverse: bool) -> usize {
+    if count > 1 {
+        if reverse {
+            count - 1
+        } else {
+            1
+        }
+    } else {
+        0
+    }
+}
+
 fn activate_window(hwnd: HWND) {
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
-        let _ = SetForegroundWindow(hwnd);
+
+        let cur_tid = GetCurrentThreadId();
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let target_tid = GetWindowThreadProcessId(hwnd, None);
+
+        let attached_fg = fg_tid != 0
+            && fg_tid != cur_tid
+            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_target = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+        // Guarantee physical Z-order promotion above all non-topmost windows
+        // (preserving WS_EX_TOPMOST if the target window already has it).
+        let was_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+        if was_topmost {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+        } else {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+        }
+
+        let _ = BringWindowToTop(hwnd);
+        let ok = SetForegroundWindow(hwnd).as_bool();
+
+        if attached_target {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+
+        if !ok || GetForegroundWindow() != hwnd {
+            SwitchToThisWindow(hwnd, true);
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
 }
 
@@ -1069,6 +1192,46 @@ unsafe extern "system" fn alt_tab_wnd_proc(
             win.on_middle_up(x, y);
             LRESULT(0)
         }
+        WM_SYSCHAR | WM_SYSKEYUP => LRESULT(0),
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_win(id: usize, title: &str, is_focused: bool) -> RunningWindow {
+        RunningWindow {
+            hwnd: HWND(id as *mut std::ffi::c_void),
+            title: title.to_string(),
+            exe_path: String::new(),
+            is_focused,
+        }
+    }
+
+    #[test]
+    fn order_windows_moves_focused_to_front_when_topmost_precedes_it() {
+        let mut wins = vec![
+            fake_win(1, "Topmost PiP", false),
+            fake_win(2, "Active Editor", true),
+            fake_win(3, "Browser", false),
+        ];
+        order_windows_for_alt_tab(&mut wins);
+        assert_eq!(wins[0].title, "Active Editor");
+        assert_eq!(wins[1].title, "Topmost PiP");
+        assert_eq!(wins[2].title, "Browser");
+        // Pressing Alt+Tab once must select index 1 (not the active window)
+        let sel = initial_selection(wins.len(), false);
+        assert_eq!(sel, 1);
+        assert!(!wins[sel].is_focused);
+    }
+
+    #[test]
+    fn initial_selection_handles_single_and_reverse() {
+        assert_eq!(initial_selection(1, false), 0);
+        assert_eq!(initial_selection(1, true), 0);
+        assert_eq!(initial_selection(4, false), 1);
+        assert_eq!(initial_selection(4, true), 3);
     }
 }

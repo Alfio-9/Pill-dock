@@ -1,5 +1,6 @@
 use crate::alt_tab::{
-    AltTabWindow, WM_ALT_TAB_CANCEL, WM_ALT_TAB_COMMIT, WM_ALT_TAB_DIR, WM_ALT_TAB_STEP,
+    AltTabWindow, ALT_TAB_OPEN, WM_ALT_TAB_CANCEL, WM_ALT_TAB_COMMIT, WM_ALT_TAB_DIR,
+    WM_ALT_TAB_STEP,
 };
 use crate::audio_viz::{AudioVisualizer, AudioVizSnapshot};
 use crate::calendar::CalendarWindow;
@@ -116,7 +117,6 @@ static HOOK_DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_RADIAL_ENABLED: AtomicBool = AtomicBool::new(false);
 static HOOK_INTERCEPT_WIN: AtomicBool = AtomicBool::new(false);
 static HOOK_ALT_TAB_ENABLED: AtomicBool = AtomicBool::new(false);
-static HOOK_ALT_TAB_OPEN: AtomicBool = AtomicBool::new(false);
 static HOOK_GAME_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SUPPRESS_NEXT_RBUTTONUP: AtomicBool = AtomicBool::new(false);
 static WIN_KEY_DOWN: AtomicBool = AtomicBool::new(false);
@@ -3153,11 +3153,11 @@ unsafe extern "system" fn win_key_hook(
                 && !HOOK_GAME_ACTIVE.load(Ordering::Relaxed)
             {
                 let alt_down = (kbd.flags.0 & 0x20) != 0; // LLKHF_ALTDOWN
-                let is_open = HOOK_ALT_TAB_OPEN.load(Ordering::Acquire);
+                let is_open = ALT_TAB_OPEN.load(Ordering::Acquire);
 
                 if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && vk == VK_TAB.0 && alt_down {
                     let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                    HOOK_ALT_TAB_OPEN.store(true, Ordering::Release);
+                    ALT_TAB_OPEN.store(true, Ordering::Release);
                     let _ = PostMessageW(
                         dock_hwnd,
                         WM_ALT_TAB_STEP,
@@ -3168,13 +3168,16 @@ unsafe extern "system" fn win_key_hook(
                 }
 
                 if is_open {
-                    if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
+                    if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && vk == VK_TAB.0 {
+                        // Swallow orphan Tab release while switcher is open
+                        return LRESULT(1);
+                    } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
                         && (vk == VK_LMENU.0 || vk == VK_RMENU.0)
                     {
-                        HOOK_ALT_TAB_OPEN.store(false, Ordering::Release);
+                        ALT_TAB_OPEN.store(false, Ordering::Release);
                         let _ = PostMessageW(dock_hwnd, WM_ALT_TAB_COMMIT, WPARAM(0), LPARAM(0));
                     } else if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && vk == VK_ESCAPE.0 {
-                        HOOK_ALT_TAB_OPEN.store(false, Ordering::Release);
+                        ALT_TAB_OPEN.store(false, Ordering::Release);
                         let _ = PostMessageW(dock_hwnd, WM_ALT_TAB_CANCEL, WPARAM(0), LPARAM(0));
                         return LRESULT(1);
                     } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
@@ -3344,8 +3347,8 @@ unsafe extern "system" fn dock_wnd_proc(
                     let game_on = app.config.behavior.hide_on_fullscreen
                         && is_game_active(&ignore, mon);
                     HOOK_GAME_ACTIVE.store(game_on, Ordering::Relaxed);
-                    if let Some(at) = &app.alt_tab {
-                        HOOK_ALT_TAB_OPEN.store(at.is_visible(), Ordering::Release);
+                    if let Some(at) = &mut app.alt_tab {
+                        at.poll_alt_released();
                     }
                     // Poll native Windows toast notifications for the Top Island
                     if let Some(notif) = app.notif_watcher.poll(
@@ -4026,21 +4029,18 @@ unsafe extern "system" fn dock_wnd_proc(
             let mon = app.monitor_rect;
             if let Some(at) = &mut app.alt_tab {
                 at.step(reverse, &cfg, accent, &ignore, mon);
-                HOOK_ALT_TAB_OPEN.store(at.is_visible(), Ordering::Release);
             }
             LRESULT(0)
         }
         WM_ALT_TAB_COMMIT => {
             if let Some(at) = &mut app.alt_tab {
                 at.commit();
-                HOOK_ALT_TAB_OPEN.store(false, Ordering::Release);
             }
             LRESULT(0)
         }
         WM_ALT_TAB_CANCEL => {
             if let Some(at) = &mut app.alt_tab {
                 at.cancel();
-                HOOK_ALT_TAB_OPEN.store(false, Ordering::Release);
             }
             LRESULT(0)
         }
