@@ -1,7 +1,8 @@
 use crate::config::{
-    AccentColor, AppearanceConfig, AutoHideMode, BackgroundStyle, BehaviorConfig, ClockFormat,
-    DockClickAction, DockConfig, IndicatorStyle, MusicCardCorner, MusicPosition, RadialMenuConfig,
-    ThemePreset, TopIslandConfig, TopIslandMode, TopIslandPosition, TrayExpandStyle, TrayPosition,
+    AccentColor, AltTabStyle, AppearanceConfig, AutoHideMode, BackgroundStyle, BehaviorConfig,
+    ClockFormat, DockClickAction, DockConfig, IndicatorStyle, MusicCardCorner, MusicPosition,
+    RadialMenuConfig, ThemePreset, TopIslandConfig, TopIslandMode, TopIslandPosition,
+    TrayExpandStyle, TrayPosition,
 };
 use crate::layered::{trim_working_set, LayeredSurface};
 use crate::windows_tracker::launch_app;
@@ -269,7 +270,7 @@ impl SettingsWindow {
             SettingsTab::Pillola => 1546.0,
             SettingsTab::Start => 880.0,
             SettingsTab::Radiale => 520.0,
-            SettingsTab::Effetti => 2636.0,
+            SettingsTab::Effetti => 2700.0,
             SettingsTab::Sistema => 320.0,
         }
     }
@@ -384,8 +385,8 @@ impl SettingsWindow {
                 SliderId::NoteFont => 1724.0,
                 SliderId::NoteOpacity => 1774.0,
                 SliderId::WallpaperBoost => 1982.0,
-                SliderId::AltTabCardWidth => 2348.0,
-                SliderId::AltTabOpacity => 2398.0,
+                SliderId::AltTabCardWidth => 2412.0,
+                SliderId::AltTabOpacity => 2462.0,
                 // Tab: Start
                 SliderId::StartWidth => 226.0,
                 SliderId::StartHeight => 276.0,
@@ -628,9 +629,9 @@ impl SettingsWindow {
                 ((self.config.appearance.wallpaper_accent_boost - 0.80) / 1.00).clamp(0.0, 1.0),
             ),
             SliderId::AltTabCardWidth => (
-                "Larghezza card",
+                "Dimensione card",
                 format!("{} px", self.config.alt_tab.card_width),
-                ((self.config.alt_tab.card_width - 190) as f32 / 90.0).clamp(0.0, 1.0),
+                ((self.config.alt_tab.card_width - 240) as f32 / 200.0).clamp(0.0, 1.0),
             ),
             SliderId::AltTabOpacity => (
                 "Opacità",
@@ -701,7 +702,7 @@ impl SettingsWindow {
                 self.config.appearance.wallpaper_accent_boost = 0.80 + (t * 20.0).round() * 0.05
             }
             SliderId::AltTabCardWidth => {
-                self.config.alt_tab.card_width = (190.0 + t * 90.0).round() as i32
+                self.config.alt_tab.card_width = (240.0 + t * 200.0).round() as i32
             }
             SliderId::AltTabOpacity => {
                 self.config.alt_tab.bg_opacity = 0.65 + t * 0.31
@@ -1515,12 +1516,20 @@ impl SettingsWindow {
                     self.render();
                     return;
                 }
-                // Alt+Tab Glass toggles (2100, 2148, 2196)
-                for (i, row_y) in [(0, 2100.0), (1, 2148.0), (2, 2196.0)] {
+                // Alt+Tab mode selector (2104: PillDock Glass | Windows nativo)
+                for (i, use_glass) in [(0, true), (1, false)] {
+                    if Self::in_rect(Self::seg_btn_rect(2104.0, 2, i), fx, cy) {
+                        self.config.alt_tab.enabled = use_glass;
+                        self.notify_owner(true);
+                        self.render();
+                        return;
+                    }
+                }
+                // Alt+Tab Glass toggles (2148, 2196)
+                for (i, row_y) in [(0, 2148.0), (1, 2196.0)] {
                     if hit_toggle(row_y) {
                         match i {
-                            0 => self.config.alt_tab.enabled = !self.config.alt_tab.enabled,
-                            1 => {
+                            0 => {
                                 self.config.alt_tab.live_previews =
                                     !self.config.alt_tab.live_previews
                             }
@@ -1534,18 +1543,31 @@ impl SettingsWindow {
                         return;
                     }
                 }
-                // Alt+Tab grid columns (2272)
-                for (i, cols) in [(0, 3usize), (1, 4), (2, 5)] {
+                // Alt+Tab style selector (2272: Griglia | Panorama | Helix)
+                for (i, st) in [
+                    (0, AltTabStyle::Grid),
+                    (1, AltTabStyle::Panorama),
+                    (2, AltTabStyle::Helix),
+                ] {
                     if Self::in_rect(Self::seg_btn_rect(2272.0, 3, i), fx, cy) {
+                        self.config.alt_tab.style = st;
+                        self.notify_owner(true);
+                        self.render();
+                        return;
+                    }
+                }
+                // Alt+Tab grid columns (2336)
+                for (i, cols) in [(0, 3usize), (1, 4), (2, 5)] {
+                    if Self::in_rect(Self::seg_btn_rect(2336.0, 3, i), fx, cy) {
                         self.config.alt_tab.max_columns = cols;
                         self.notify_owner(true);
                         self.render();
                         return;
                     }
                 }
-                // Alt+Tab background style (2462)
+                // Alt+Tab background style (2526)
                 for (i, &style) in BackgroundStyle::ALL.iter().enumerate() {
-                    if Self::in_rect(Self::bg_style_rect(2462.0, i), fx, cy) {
+                    if Self::in_rect(Self::bg_style_rect(2526.0, i), fx, cy) {
                         self.config.alt_tab.bg_style = style;
                         self.notify_owner(true);
                         self.render();
@@ -3052,14 +3074,14 @@ impl SettingsWindow {
                     draw_seg_row(2012.0, &[("Aggiorna colore dallo sfondo ora", false)]);
 
                     // Card 10: Alt+Tab in Vetro (DWM)
-                    draw_card(2074.0, 2616.0);
-                    draw_section("Alt+Tab in vetro (DWM)", 2082.0);
-                    draw_toggle_row(
-                        false,
-                        2100.0,
-                        "Attiva Alt+Tab Glass",
-                        "Sostituisce Alt+Tab con griglia Liquid Glass",
-                        self.config.alt_tab.enabled,
+                    draw_card(2074.0, 2680.0);
+                    draw_section("Alt+Tab (Switcher finestre)", 2082.0);
+                    draw_seg_row(
+                        2104.0,
+                        &[
+                            ("PillDock Glass", self.config.alt_tab.enabled),
+                            ("Windows nativo", !self.config.alt_tab.enabled),
+                        ],
                     );
                     draw_toggle_row(
                         true,
@@ -3075,18 +3097,28 @@ impl SettingsWindow {
                         "",
                         self.config.alt_tab.show_close_btn,
                     );
-                    draw_section("Colonne griglia", 2248.0);
-                    let ac = self.config.alt_tab.max_columns;
+                    draw_section("Stile switcher", 2248.0);
+                    let ats = self.config.alt_tab.style;
                     draw_seg_row(
                         2272.0,
+                        &[
+                            ("Griglia", ats == AltTabStyle::Grid),
+                            ("Panorama", ats == AltTabStyle::Panorama),
+                            ("Helix", ats == AltTabStyle::Helix),
+                        ],
+                    );
+                    draw_section("Colonne griglia", 2314.0);
+                    let ac = self.config.alt_tab.max_columns;
+                    draw_seg_row(
+                        2336.0,
                         &[
                             ("3 colonne", ac == 3),
                             ("4 colonne", ac == 4),
                             ("5 colonne", ac == 5),
                         ],
                     );
-                    draw_section("Sfondo Alt+Tab", 2438.0);
-                    draw_bg_picker(2462.0, self.config.alt_tab.bg_style);
+                    draw_section("Sfondo Alt+Tab", 2502.0);
+                    draw_bg_picker(2526.0, self.config.alt_tab.bg_style);
                 }
                 SettingsTab::Sistema => {
                     draw_card(4.0, 180.0);

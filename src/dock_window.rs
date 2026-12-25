@@ -3049,6 +3049,9 @@ impl DockApp {
             Ordering::Relaxed,
         );
         HOOK_ALT_TAB_ENABLED.store(self.config.alt_tab.enabled, Ordering::Relaxed);
+        if !self.config.alt_tab.enabled {
+            ALT_TAB_OPEN.store(false, Ordering::Release);
+        }
     }
 
     fn cleanup_hooks(&mut self) {

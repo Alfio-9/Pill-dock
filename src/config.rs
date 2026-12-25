@@ -999,10 +999,26 @@ impl Default for StartMenuConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AltTabStyle {
+    Grid,
+    Panorama,
+    Helix,
+}
+
+impl Default for AltTabStyle {
+    fn default() -> Self {
+        Self::Panorama
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AltTabConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub style: AltTabStyle,
     #[serde(default = "default_true")]
     pub live_previews: bool,
     #[serde(default = "default_true")]
@@ -1023,6 +1039,7 @@ impl Default for AltTabConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            style: AltTabStyle::Panorama,
             live_previews: true,
             show_close_btn: true,
             max_columns: default_alt_tab_cols(),
@@ -1147,7 +1164,7 @@ fn default_alt_tab_cols() -> usize {
     4
 }
 fn default_alt_tab_card_w() -> i32 {
-    236
+    310
 }
 fn default_alt_tab_opacity() -> f32 {
     0.88
