@@ -86,37 +86,6 @@ impl DockApp {
                 a: 0.0,
             }));
 
-            // 1. Soft multi-layer outer drop shadow
-            let shadow_layers: [(f32, f32, f32); 3] = [
-                (4.0, 3.0, 0.14),
-                (2.2, 2.0, 0.22),
-                (1.0, 1.0, 0.28),
-            ];
-            for (spread, y_off, alpha) in shadow_layers {
-                if let Ok(sh_brush) = rt.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: alpha,
-                    },
-                    None,
-                ) {
-                    let sh_h = ph + spread * 2.0;
-                    let sh_rect = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: ox - spread,
-                            top: oy - spread + y_off,
-                            right: ox + pw + spread,
-                            bottom: oy + ph + spread + y_off,
-                        },
-                        radiusX: sh_h * 0.5,
-                        radiusY: sh_h * 0.5,
-                    };
-                    rt.FillRoundedRectangle(&sh_rect, &sh_brush);
-                }
-            }
-
             let pill_rect = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: ox + 0.5,
@@ -128,118 +97,32 @@ impl DockApp {
                 radiusY: radius - 0.5,
             };
 
-            // 2. Dynamic background gradient (single vertical or 2-color horizontal L->R)
-            let (c_top, c_mid, c_bot, b_top, b_bot, liquid_sheen, is_horiz) = self
-                .config
-                .appearance
-                .bg_style
-                .resolved_gradient(self.config.appearance.bg_style_end, bg_alpha);
-            let bg_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: c_top[0],
-                        g: c_top[1],
-                        b: c_top[2],
-                        a: c_top[3],
-                    },
+            // 1-2. Unified Surface Material (Classic / Frosted / LiquidGlass + shadows + specular rim)
+            let dock_cursor_local = self.cursor_glow_x.map(|gx| (gx, oy + ph * 0.5));
+            let dock_screen_rect = RECT {
+                left: wx + ox.round() as i32,
+                top: wy + oy.round() as i32,
+                right: wx + (ox + pw).round() as i32,
+                bottom: wy + (oy + ph).round() as i32,
+            };
+            draw_surface(
+                rt,
+                Some(&self.d2d_factory),
+                &SurfaceSpec {
+                    rect: pill_rect.rect,
+                    radius: pill_rect.radiusX,
+                    screen_rect: dock_screen_rect,
+                    monitor_rect: self.monitor_rect,
+                    bg_style: self.config.appearance.bg_style,
+                    bg_style_end: self.config.appearance.bg_style_end,
+                    opacity: bg_alpha,
+                    accent_rgb: self.config.appearance.effective_accent().rgb(),
+                    cursor_local: dock_cursor_local,
+                    flush_top: false,
+                    draw_shadow: true,
                 },
-                D2D1_GRADIENT_STOP {
-                    position: 0.5,
-                    color: D2D1_COLOR_F {
-                        r: c_mid[0],
-                        g: c_mid[1],
-                        b: c_mid[2],
-                        a: c_mid[3],
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: c_bot[0],
-                        g: c_bot[1],
-                        b: c_bot[2],
-                        a: c_bot[3],
-                    },
-                },
-            ];
-            if let Ok(stop_col) =
-                rt.CreateGradientStopCollection(&bg_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            {
-                let grad_props = if is_horiz {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: ox, y: oy },
-                        endPoint: D2D_POINT_2F { x: ox + pw, y: oy },
-                    }
-                } else {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                        endPoint: D2D_POINT_2F { x: 0.0, y: oy + ph },
-                    }
-                };
-                if let Ok(bg_brush) = rt.CreateLinearGradientBrush(&grad_props, None, &stop_col) {
-                    rt.FillRoundedRectangle(&pill_rect, &bg_brush);
-                }
-            }
-
-            // 2b. Glossy inner top glass reflection for Liquid / Ice / Frosted styles
-            if liquid_sheen {
-                let sheen_stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.16,
-                        },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.45,
-                        color: D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.03,
-                        },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.0,
-                        },
-                    },
-                ];
-                if let Ok(sc) = rt.CreateGradientStopCollection(
-                    &sheen_stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                ) {
-                    let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: oy + 1.0 },
-                        endPoint: D2D_POINT_2F {
-                            x: 0.0,
-                            y: oy + ph * 0.55,
-                        },
-                    };
-                    if let Ok(sb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                        let inner_rr = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: ox + 2.0,
-                                top: oy + 1.5,
-                                right: ox + pw - 2.0,
-                                bottom: oy + ph - 2.0,
-                            },
-                            radiusX: (radius - 2.0).max(2.0),
-                            radiusY: (radius - 2.0).max(2.0),
-                        };
-                        rt.FillRoundedRectangle(&inner_rr, &sb);
-                    }
-                }
-            }
+                None,
+            );
 
             // 3. Vertical hairline dividers (Start button + pinned/running)
             let div_brush = rt.CreateSolidColorBrush(
@@ -408,59 +291,6 @@ impl DockApp {
                     1.0,
                     None,
                 );
-            }
-
-            // 4. Crisp top-lit 1px specular pill rim border (matches active BackgroundStyle!)
-            let border_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: b_top[0],
-                        g: b_top[1],
-                        b: b_top[2],
-                        a: b_top[3],
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.5,
-                    color: D2D1_COLOR_F {
-                        r: (b_top[0] + b_bot[0]) * 0.5,
-                        g: (b_top[1] + b_bot[1]) * 0.5,
-                        b: (b_top[2] + b_bot[2]) * 0.5,
-                        a: (b_top[3] + b_bot[3]) * 0.45,
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: b_bot[0],
-                        g: b_bot[1],
-                        b: b_bot[2],
-                        a: b_bot[3],
-                    },
-                },
-            ];
-            if let Ok(stop_col) = rt.CreateGradientStopCollection(
-                &border_stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            ) {
-                let grad_props = if is_horiz {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: ox, y: oy },
-                        endPoint: D2D_POINT_2F { x: ox + pw, y: oy },
-                    }
-                } else {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                        endPoint: D2D_POINT_2F { x: 0.0, y: oy + ph },
-                    }
-                };
-                if let Ok(border_brush) =
-                    rt.CreateLinearGradientBrush(&grad_props, None, &stop_col)
-                {
-                    rt.DrawRoundedRectangle(&pill_rect, &border_brush, 1.1, None);
-                }
             }
 
             // 4b. Liquid Specular Cursor Glow (tinted with global accent color)

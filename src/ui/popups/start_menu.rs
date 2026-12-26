@@ -1,23 +1,27 @@
-use crate::core::config::{AccentColor, PinnedApp, StartMenuConfig};
+use crate::core::config::{normalize_path, AccentColor, PinnedApp, StartMenuConfig};
 use crate::core::icons::IconCache;
 use crate::core::layered::{trim_working_set, LayeredSurface};
+use crate::core::win_utils::primary_monitor_rect;
+use crate::system::apps_catalog::{
+    launch_catalog_app, normalize_app_id, CatalogApp, SharedAppsCatalog,
+};
+use crate::system::lyrics::url_encode;
 use crate::system::windows_tracker::launch_app;
+use crate::ui::chrome::{draw_surface, SurfaceSpec};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
-    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1DCRenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT,
+    D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -31,37 +35,65 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, LoadCursorW, RegisterClassW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW,
-    GWLP_USERDATA, HWND_TOPMOST, IDC_HAND, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_CHAR, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW,
+    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_HAND, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_TOGGLE_START: u32 = WM_APP + 45;
+pub const WM_START_MENU_ACTION: u32 = WM_APP + 46;
+pub const WM_START_CATALOG_READY: u32 = WM_APP + 47;
 
+const TIMER_LAZY_ICONS: usize = 1;
 const SHADOW_PAD: i32 = 16;
 const FOOTER_H: f32 = 54.0;
 const ROW_H: f32 = 42.0;
+const CTX_W: f32 = 216.0;
+const CTX_ROW_H: f32 = 34.0;
+const CTX_PAD: f32 = 6.0;
+
+#[derive(Clone)]
+pub enum StartMenuAction {
+    TogglePin { name: String, target: String },
+    HideApp { id: String },
+}
 
 #[derive(Clone)]
 struct StartApp {
+    id: String,
     name: String,
-    name_lower: String,
     path: String,
     args: String,
+}
+
+#[derive(Clone)]
+struct ContextMenuState {
+    rect: D2D_RECT_F,
+    name: String,
+    target: String,
+    app_id: String,
+    is_pinned: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StartHit {
     Pinned(usize),
+    PinnedUnpin(usize),
     App(usize),
+    AppPin(usize),
+    AppMenu(usize),
+    WebSearch,
     PowerBtn,
     PowerAction(usize), // 0=Lock, 1=Sleep, 2=Restart, 3=Shutdown
+    CtxItem(usize),     // 0=TogglePin, 1=HideApp
 }
 
 pub struct StartMenuWindow {
     pub hwnd: HWND,
+    owner_hwnd: HWND,
     rt: ID2D1DCRenderTarget,
     search_fmt: IDWriteTextFormat,
     section_fmt: IDWriteTextFormat,
@@ -69,21 +101,26 @@ pub struct StartMenuWindow {
     row_fmt: IDWriteTextFormat,
     user_fmt: IDWriteTextFormat,
     btn_fmt: IDWriteTextFormat,
+    ctx_fmt: IDWriteTextFormat,
     surface: Option<LayeredSurface>,
     icon_cache: IconCache,
     bitmap_cache: HashMap<String, ID2D1Bitmap>,
 
+    catalog: SharedAppsCatalog,
     cfg: StartMenuConfig,
     accent: AccentColor,
     pinned: Vec<StartApp>,
-    all_apps: Vec<StartApp>,
-    catalog_loaded: bool,
+    all_apps: Vec<CatalogApp>,
     filtered: Vec<usize>, // indices into all_apps
 
     query: String,
     scroll_y: f32,
     hovered: Option<StartHit>,
     power_open: bool,
+    ctx_menu: Option<ContextMenuState>,
+    pending_action: Option<StartMenuAction>,
+    lazy_timer_running: bool,
+    brave_exe_path: Option<String>,
     username: String,
 
     visible: bool,
@@ -94,8 +131,10 @@ pub struct StartMenuWindow {
 impl StartMenuWindow {
     pub fn new(
         hinstance: HINSTANCE,
+        owner_hwnd: HWND,
         rt: ID2D1DCRenderTarget,
         dwrite: &IDWriteFactory,
+        catalog: SharedAppsCatalog,
     ) -> windows::core::Result<Box<Self>> {
         let make_fmt = |size: f32, weight, align| unsafe {
             let f = dwrite.CreateTextFormat(
@@ -120,12 +159,14 @@ impl StartMenuWindow {
         let row_fmt = make_fmt(13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?;
         let user_fmt = make_fmt(13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?;
         let btn_fmt = make_fmt(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        let ctx_fmt = make_fmt(12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?;
 
         let username = std::env::var("USERNAME").unwrap_or_else(|_| "Utente".to_string());
         let cfg = StartMenuConfig::default();
 
         let mut sm = Box::new(Self {
             hwnd: HWND(std::ptr::null_mut()),
+            owner_hwnd,
             rt,
             search_fmt,
             section_fmt,
@@ -133,19 +174,24 @@ impl StartMenuWindow {
             row_fmt,
             user_fmt,
             btn_fmt,
+            ctx_fmt,
             surface: None,
             icon_cache: IconCache::new(),
             bitmap_cache: HashMap::new(),
+            catalog,
             cfg: cfg.clone(),
             accent: AccentColor::Ice,
             pinned: Vec::new(),
             all_apps: Vec::new(),
-            catalog_loaded: false,
             filtered: Vec::new(),
             query: String::new(),
             scroll_y: 0.0,
             hovered: None,
             power_open: false,
+            ctx_menu: None,
+            pending_action: None,
+            lazy_timer_running: false,
+            brave_exe_path: find_brave_exe().map(|p| p.to_string_lossy().to_string()),
             username,
             visible: false,
             pos_x: 0,
@@ -189,6 +235,38 @@ impl StartMenuWindow {
         self.visible
     }
 
+    pub fn take_pending_action(&mut self) -> Option<StartMenuAction> {
+        self.pending_action.take()
+    }
+
+    pub fn on_catalog_ready(&mut self) {
+        self.all_apps = self.catalog.snapshot();
+        self.rebuild_filter();
+        if self.visible {
+            self.render();
+        }
+    }
+
+    pub fn sync_from_config(&mut self, cfg: &StartMenuConfig, pinned: &[PinnedApp]) {
+        self.cfg = cfg.clone();
+        self.cfg.width = self.cfg.width.clamp(440, 720);
+        self.cfg.height = self.cfg.height.clamp(440, 760);
+        self.cfg.pinned_cols = self.cfg.pinned_cols.clamp(4, 6);
+        self.pinned = pinned
+            .iter()
+            .map(|p| StartApp {
+                id: normalize_app_id(&p.exe_path),
+                name: p.name.clone(),
+                path: p.exe_path.clone(),
+                args: p.args.clone(),
+            })
+            .collect();
+        self.rebuild_filter();
+        if self.visible {
+            self.render();
+        }
+    }
+
     pub fn toggle(
         &mut self,
         cfg: &StartMenuConfig,
@@ -210,20 +288,20 @@ impl StartMenuWindow {
         self.scroll_y = 0.0;
         self.hovered = None;
         self.power_open = false;
+        self.ctx_menu = None;
 
         self.pinned = pinned
             .iter()
             .map(|p| StartApp {
+                id: normalize_app_id(&p.exe_path),
                 name: p.name.clone(),
-                name_lower: p.name.to_lowercase(),
                 path: p.exe_path.clone(),
                 args: p.args.clone(),
             })
             .collect();
 
-        if !self.catalog_loaded {
-            self.all_apps = scan_start_menu_apps();
-            self.catalog_loaded = true;
+        if self.all_apps.is_empty() && self.catalog.is_loaded() {
+            self.all_apps = self.catalog.snapshot();
         }
         self.rebuild_filter();
 
@@ -253,12 +331,14 @@ impl StartMenuWindow {
     }
 
     pub fn hide(&mut self) {
+        self.stop_lazy_timer();
         if self.visible {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
             self.visible = false;
             self.power_open = false;
+            self.ctx_menu = None;
             self.hovered = None;
             self.surface = None;
             self.bitmap_cache.clear();
@@ -266,16 +346,35 @@ impl StartMenuWindow {
         }
     }
 
+    fn stop_lazy_timer(&mut self) {
+        if self.lazy_timer_running {
+            self.lazy_timer_running = false;
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_LAZY_ICONS);
+            }
+        }
+    }
+
     fn rebuild_filter(&mut self) {
         let q = self.query.trim().to_lowercase();
+        let hidden_set: HashSet<String> = self
+            .cfg
+            .hidden_apps
+            .iter()
+            .map(|h| normalize_app_id(h))
+            .collect();
+        let hide_noise = self.cfg.hide_system_utilities;
+
         self.filtered.clear();
-        if q.is_empty() {
-            self.filtered.extend(0..self.all_apps.len());
-        } else {
-            for (i, app) in self.all_apps.iter().enumerate() {
-                if app.name_lower.contains(&q) {
-                    self.filtered.push(i);
-                }
+        for (i, app) in self.all_apps.iter().enumerate() {
+            if hidden_set.contains(&app.id) {
+                continue;
+            }
+            if hide_noise && app.is_noise {
+                continue;
+            }
+            if q.is_empty() || app.name_lower.contains(&q) {
+                self.filtered.push(i);
             }
         }
         self.scroll_y = 0.0;
@@ -300,12 +399,20 @@ impl StartMenuWindow {
         SHADOW_PAD as f32 + ph - footer - 6.0
     }
 
+    fn has_web_search_row(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    fn total_list_rows(&self) -> usize {
+        self.filtered.len() + if self.has_web_search_row() { 1 } else { 0 }
+    }
+
     fn max_scroll(&self) -> f32 {
         if !self.cfg.show_all_apps && self.query.is_empty() {
             return 0.0;
         }
         let vp_h = (self.list_bot_y() - self.list_top_y() - 26.0).max(40.0);
-        let total = (self.filtered.len() as f32) * ROW_H + 8.0;
+        let total = (self.total_list_rows() as f32) * ROW_H + 8.0;
         (total - vp_h).max(0.0)
     }
 
@@ -340,12 +447,64 @@ impl StartMenuWindow {
         }
     }
 
+    fn ctx_item_rect(menu_rect: D2D_RECT_F, idx: usize) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: menu_rect.left + CTX_PAD,
+            top: menu_rect.top + CTX_PAD + (idx as f32) * CTX_ROW_H,
+            right: menu_rect.right - CTX_PAD,
+            bottom: menu_rect.top + CTX_PAD + ((idx + 1) as f32) * CTX_ROW_H,
+        }
+    }
+
+    fn pinned_unpin_rect(tr: D2D_RECT_F) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: tr.right - 20.0,
+            top: tr.top + 3.0,
+            right: tr.right - 2.0,
+            bottom: tr.top + 21.0,
+        }
+    }
+
+    fn app_pin_rect(rr: D2D_RECT_F) -> D2D_RECT_F {
+        let cy = (rr.top + rr.bottom) * 0.5;
+        D2D_RECT_F {
+            left: rr.right - 66.0,
+            top: cy - 14.0,
+            right: rr.right - 38.0,
+            bottom: cy + 14.0,
+        }
+    }
+
+    fn app_menu_rect(rr: D2D_RECT_F) -> D2D_RECT_F {
+        let cy = (rr.top + rr.bottom) * 0.5;
+        D2D_RECT_F {
+            left: rr.right - 34.0,
+            top: cy - 14.0,
+            right: rr.right - 6.0,
+            bottom: cy + 14.0,
+        }
+    }
+
+    fn rect_contains(r: D2D_RECT_F, fx: f32, fy: f32) -> bool {
+        fx >= r.left && fx <= r.right && fy >= r.top && fy <= r.bottom
+    }
+
     fn hit_test(&self, x: i32, y: i32) -> Option<StartHit> {
         let fx = x as f32;
         let fy = y as f32;
         let ox = SHADOW_PAD as f32;
         let oy = SHADOW_PAD as f32;
         let pw = self.cfg.width as f32;
+
+        if let Some(ctx) = &self.ctx_menu {
+            for i in 0..2 {
+                let r = Self::ctx_item_rect(ctx.rect, i);
+                if fx >= r.left && fx <= r.right && fy >= r.top && fy <= r.bottom {
+                    return Some(StartHit::CtxItem(i));
+                }
+            }
+            return None;
+        }
 
         if self.power_open {
             for i in 0..4 {
@@ -375,7 +534,16 @@ impl StartMenuWindow {
                 let c = i % cols;
                 let left = ox + 20.0 + (c as f32) * cell_w + 3.0;
                 let top = grid_top + (r as f32) * 76.0;
-                if fx >= left && fx <= left + cell_w - 6.0 && fy >= top && fy <= top + 70.0 {
+                let tr = D2D_RECT_F {
+                    left,
+                    top,
+                    right: left + cell_w - 6.0,
+                    bottom: top + 70.0,
+                };
+                if Self::rect_contains(tr, fx, fy) {
+                    if Self::rect_contains(Self::pinned_unpin_rect(tr), fx, fy) {
+                        return Some(StartHit::PinnedUnpin(i));
+                    }
                     return Some(StartHit::Pinned(i));
                 }
             }
@@ -390,7 +558,22 @@ impl StartMenuWindow {
                 if rel_y >= 0.0 {
                     let idx = (rel_y / ROW_H) as usize;
                     if idx < self.filtered.len() {
+                        let ry = vp_top + (idx as f32) * ROW_H - self.scroll_y;
+                        let rr = D2D_RECT_F {
+                            left: ox + 18.0,
+                            top: ry + 2.0,
+                            right: ox + pw - 26.0,
+                            bottom: ry + ROW_H - 2.0,
+                        };
+                        if Self::rect_contains(Self::app_pin_rect(rr), fx, fy) {
+                            return Some(StartHit::AppPin(idx));
+                        }
+                        if Self::rect_contains(Self::app_menu_rect(rr), fx, fy) {
+                            return Some(StartHit::AppMenu(idx));
+                        }
                         return Some(StartHit::App(idx));
+                    } else if self.has_web_search_row() && idx == self.filtered.len() {
+                        return Some(StartHit::WebSearch);
                     }
                 }
             }
@@ -420,30 +603,198 @@ impl StartMenuWindow {
         }
     }
 
+    fn is_target_pinned(&self, name: &str, target: &str) -> bool {
+        let norm = normalize_path(target);
+        let name_norm = name.trim().to_lowercase();
+        self.pinned.iter().any(|p| {
+            normalize_path(&p.path) == norm
+                || (!name_norm.is_empty() && p.name.trim().to_lowercase() == name_norm)
+        })
+    }
+
+    fn toggle_pin_local_and_notify(&mut self, name: String, target: String, app_id: String) {
+        let norm = normalize_path(&target);
+        let name_norm = name.trim().to_lowercase();
+        if let Some(pos) = self.pinned.iter().position(|p| {
+            normalize_path(&p.path) == norm
+                || (!name_norm.is_empty() && p.name.trim().to_lowercase() == name_norm)
+        }) {
+            self.pinned.remove(pos);
+        } else {
+            self.pinned.push(StartApp {
+                id: app_id,
+                name: name.clone(),
+                path: target.clone(),
+                args: String::new(),
+            });
+        }
+        self.post_action(StartMenuAction::TogglePin { name, target });
+    }
+
+    fn open_context_menu_at(
+        &mut self,
+        x: f32,
+        y: f32,
+        name: String,
+        target: String,
+        app_id: String,
+        is_pinned: bool,
+    ) {
+        let ox = SHADOW_PAD as f32;
+        let oy = SHADOW_PAD as f32;
+        let pw = self.cfg.width as f32;
+        let ph = self.cfg.height as f32;
+        let menu_h = CTX_ROW_H * 2.0 + CTX_PAD * 2.0;
+        let mx = x.clamp(ox + 10.0, (ox + pw - CTX_W - 10.0).max(ox + 10.0));
+        let my = y.clamp(oy + 10.0, (oy + ph - menu_h - 10.0).max(oy + 10.0));
+        self.ctx_menu = Some(ContextMenuState {
+            rect: D2D_RECT_F {
+                left: mx,
+                top: my,
+                right: mx + CTX_W,
+                bottom: my + menu_h,
+            },
+            name,
+            target,
+            app_id,
+            is_pinned,
+        });
+        self.hovered = None;
+    }
+
+    fn post_action(&mut self, action: StartMenuAction) {
+        self.pending_action = Some(action);
+        if !self.owner_hwnd.0.is_null() {
+            unsafe {
+                let _ = PostMessageW(self.owner_hwnd, WM_START_MENU_ACTION, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn on_right_up(&mut self, x: i32, y: i32) {
+        self.ctx_menu = None;
+        self.power_open = false;
+
+        let target_info = match self.hit_test(x, y) {
+            Some(StartHit::Pinned(i)) | Some(StartHit::PinnedUnpin(i)) => {
+                self.pinned.get(i).map(|app| {
+                    (
+                        app.name.clone(),
+                        app.path.clone(),
+                        app.id.clone(),
+                        true,
+                    )
+                })
+            }
+            Some(StartHit::App(fi))
+            | Some(StartHit::AppPin(fi))
+            | Some(StartHit::AppMenu(fi)) => self
+                .filtered
+                .get(fi)
+                .and_then(|&idx| self.all_apps.get(idx))
+                .map(|app| {
+                    let pinned = self.is_target_pinned(&app.name, &app.launch_target);
+                    (
+                        app.name.clone(),
+                        app.launch_target.clone(),
+                        app.id.clone(),
+                        pinned,
+                    )
+                }),
+            _ => None,
+        };
+
+        if let Some((name, target, app_id, is_pinned)) = target_info {
+            self.open_context_menu_at(x as f32, y as f32, name, target, app_id, is_pinned);
+        }
+        self.render();
+    }
+
     fn on_left_up(&mut self, x: i32, y: i32) {
         let Some(hit) = self.hit_test(x, y) else {
-            if self.power_open {
-                self.power_open = false;
+            let changed = self.power_open || self.ctx_menu.is_some();
+            self.power_open = false;
+            self.ctx_menu = None;
+            if changed {
                 self.render();
             }
             return;
         };
         match hit {
+            StartHit::CtxItem(item_idx) => {
+                if let Some(ctx) = self.ctx_menu.take() {
+                    if item_idx == 0 {
+                        self.toggle_pin_local_and_notify(ctx.name, ctx.target, ctx.app_id);
+                    } else {
+                        if !self
+                            .cfg
+                            .hidden_apps
+                            .iter()
+                            .any(|h| normalize_app_id(h) == ctx.app_id)
+                        {
+                            self.cfg.hidden_apps.push(ctx.app_id.clone());
+                        }
+                        self.rebuild_filter();
+                        self.post_action(StartMenuAction::HideApp { id: ctx.app_id });
+                    }
+                    self.hovered = None;
+                    self.render();
+                }
+            }
+            StartHit::PinnedUnpin(i) => {
+                if let Some(app) = self.pinned.get(i).cloned() {
+                    self.toggle_pin_local_and_notify(app.name, app.path, app.id);
+                    self.hovered = None;
+                    self.render();
+                }
+            }
             StartHit::Pinned(i) => {
                 if let Some(app) = self.pinned.get(i).cloned() {
                     self.hide();
-                    launch_app(&app.path, &app.args);
+                    launch_catalog_app(&app.path, &app.args);
+                }
+            }
+            StartHit::AppPin(fi) => {
+                if let Some(&idx) = self.filtered.get(fi) {
+                    if let Some(app) = self.all_apps.get(idx).cloned() {
+                        self.toggle_pin_local_and_notify(app.name, app.launch_target, app.id);
+                        self.render();
+                    }
+                }
+            }
+            StartHit::AppMenu(fi) => {
+                if let Some(&idx) = self.filtered.get(fi) {
+                    if let Some(app) = self.all_apps.get(idx).cloned() {
+                        let pinned = self.is_target_pinned(&app.name, &app.launch_target);
+                        self.open_context_menu_at(
+                            (x as f32) - CTX_W + 16.0,
+                            (y as f32) + 8.0,
+                            app.name,
+                            app.launch_target,
+                            app.id,
+                            pinned,
+                        );
+                        self.render();
+                    }
                 }
             }
             StartHit::App(fi) => {
                 if let Some(&idx) = self.filtered.get(fi) {
                     if let Some(app) = self.all_apps.get(idx).cloned() {
                         self.hide();
-                        launch_app(&app.path, &app.args);
+                        launch_catalog_app(&app.launch_target, "");
                     }
                 }
             }
+            StartHit::WebSearch => {
+                let q = self.query.trim().to_string();
+                if !q.is_empty() {
+                    self.hide();
+                    open_brave_search(&q);
+                }
+            }
             StartHit::PowerBtn => {
+                self.ctx_menu = None;
                 self.power_open = !self.power_open;
                 self.render();
             }
@@ -469,7 +820,7 @@ impl StartMenuWindow {
             self.render();
         } else if ch >= 32 {
             if let Some(c) = char::from_u32(ch) {
-                if self.query.chars().count() < 40 {
+                if self.query.chars().count() < 80 {
                     self.query.push(c);
                     self.rebuild_filter();
                     self.render();
@@ -480,7 +831,13 @@ impl StartMenuWindow {
 
     fn on_key_down(&mut self, vk: u16) {
         if vk == VK_ESCAPE.0 {
-            if !self.query.is_empty() {
+            if self.ctx_menu.is_some() {
+                self.ctx_menu = None;
+                self.render();
+            } else if self.power_open {
+                self.power_open = false;
+                self.render();
+            } else if !self.query.is_empty() {
                 self.query.clear();
                 self.rebuild_filter();
                 self.render();
@@ -491,20 +848,33 @@ impl StartMenuWindow {
             if let Some(&idx) = self.filtered.first() {
                 if let Some(app) = self.all_apps.get(idx).cloned() {
                     self.hide();
-                    launch_app(&app.path, &app.args);
+                    launch_catalog_app(&app.launch_target, "");
                 }
+            } else if self.has_web_search_row() {
+                let q = self.query.trim().to_string();
+                self.hide();
+                open_brave_search(&q);
             }
         }
     }
 
-    fn get_bitmap(
+    fn get_bitmap_lazy(
         rt: &ID2D1DCRenderTarget,
         bitmap_cache: &mut HashMap<String, ID2D1Bitmap>,
         icon_cache: &mut IconCache,
         path: &str,
+        budget: &mut usize,
+        pending: &mut bool,
     ) -> Option<ID2D1Bitmap> {
         if let Some(b) = bitmap_cache.get(path) {
             return Some(b.clone());
+        }
+        if !icon_cache.is_cached(path) {
+            if *budget == 0 {
+                *pending = true;
+                return None;
+            }
+            *budget -= 1;
         }
         let icon = icon_cache.get_or_load(path, path, None)?;
         let props = D2D1_BITMAP_PROPERTIES {
@@ -541,6 +911,18 @@ impl StartMenuWindow {
         let list_top = self.list_top_y();
         let list_bot = self.list_bot_y();
         let max_s = self.max_scroll();
+        let has_web_search = self.has_web_search_row();
+        let total_rows = self.total_list_rows();
+        let pinned_paths: HashSet<String> = self
+            .pinned
+            .iter()
+            .map(|p| normalize_path(&p.path))
+            .collect();
+        let pinned_names: HashSet<String> = self
+            .pinned
+            .iter()
+            .map(|p| p.name.trim().to_lowercase())
+            .collect();
         let power_r = self.power_btn_rect();
         let power_acts = [
             self.power_action_rect(0),
@@ -573,10 +955,8 @@ impl StartMenuWindow {
 
         let (ar, ag, ab) = self.accent.rgb();
         let accent_is_light = (0.299 * ar + 0.587 * ag + 0.114 * ab) > 0.62;
-        let (c_top, c_mid, c_bot, b_top, b_bot, liquid_sheen, is_horiz) = self
-            .cfg
-            .bg_style
-            .resolved_gradient(self.cfg.bg_style_end, self.cfg.bg_opacity.max(0.80));
+        let mut icon_budget: usize = 6;
+        let mut pending_icons = false;
 
         unsafe {
             let rt = &self.rt;
@@ -588,180 +968,35 @@ impl StartMenuWindow {
                 a: 0.0,
             }));
 
-            // 1. Soft shadow
-            for (spread, y_off, alpha) in [(8.0, 6.0, 0.14), (4.0, 3.0, 0.24)] {
-                if let Ok(sh) = rt.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: alpha,
+            // 1-3. Unified surface (Classic / Frosted / LiquidGlass)
+            draw_surface(
+                rt,
+                None,
+                &SurfaceSpec {
+                    rect: D2D_RECT_F {
+                        left: ox + 0.5,
+                        top: oy + 0.5,
+                        right: ox + pw - 0.5,
+                        bottom: oy + ph - 0.5,
                     },
-                    None,
-                ) {
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: ox - spread,
-                                top: oy - spread + y_off,
-                                right: ox + pw + spread,
-                                bottom: oy + ph + spread + y_off,
-                            },
-                            radiusX: radius + spread * 0.4,
-                            radiusY: radius + spread * 0.4,
-                        },
-                        &sh,
-                    );
-                }
-            }
-
-            let panel_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: ox + 0.5,
-                    top: oy + 0.5,
-                    right: ox + pw - 0.5,
-                    bottom: oy + ph - 0.5,
+                    radius,
+                    screen_rect: RECT {
+                        left: self.pos_x + ox.round() as i32,
+                        top: self.pos_y + oy.round() as i32,
+                        right: self.pos_x + (ox + pw).round() as i32,
+                        bottom: self.pos_y + (oy + ph).round() as i32,
+                    },
+                    monitor_rect: primary_monitor_rect(),
+                    bg_style: self.cfg.bg_style,
+                    bg_style_end: self.cfg.bg_style_end,
+                    opacity: (self.cfg.bg_opacity.max(0.80) + 0.06).min(0.97),
+                    accent_rgb: (ar, ag, ab),
+                    cursor_local: None,
+                    flush_top: false,
+                    draw_shadow: true,
                 },
-                radiusX: radius,
-                radiusY: radius,
-            };
-
-            // 2. Background gradient
-            let bg_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: c_top[0],
-                        g: c_top[1],
-                        b: c_top[2],
-                        a: (c_top[3] + 0.06).min(0.97),
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.5,
-                    color: D2D1_COLOR_F {
-                        r: c_mid[0],
-                        g: c_mid[1],
-                        b: c_mid[2],
-                        a: (c_mid[3] + 0.06).min(0.97),
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: c_bot[0],
-                        g: c_bot[1],
-                        b: c_bot[2],
-                        a: (c_bot[3] + 0.06).min(0.98),
-                    },
-                },
-            ];
-            if let Ok(sc) =
-                rt.CreateGradientStopCollection(&bg_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            {
-                let gp = if is_horiz {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: ox, y: oy },
-                        endPoint: D2D_POINT_2F { x: ox + pw, y: oy },
-                    }
-                } else {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                        endPoint: D2D_POINT_2F { x: 0.0, y: oy + ph },
-                    }
-                };
-                if let Ok(bg) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                    rt.FillRoundedRectangle(&panel_rr, &bg);
-                }
-            }
-
-            if liquid_sheen {
-                let sheen_stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.16,
-                        },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.35,
-                        color: D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.03,
-                        },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.0,
-                        },
-                    },
-                ];
-                if let Ok(sc) = rt.CreateGradientStopCollection(
-                    &sheen_stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                ) {
-                    let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: oy + 1.0 },
-                        endPoint: D2D_POINT_2F {
-                            x: 0.0,
-                            y: oy + ph * 0.36,
-                        },
-                    };
-                    if let Ok(sb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                        rt.FillRoundedRectangle(&panel_rr, &sb);
-                    }
-                }
-            }
-
-            // 3. Border
-            let b_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: b_top[0],
-                        g: b_top[1],
-                        b: b_top[2],
-                        a: b_top[3],
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: b_bot[0],
-                        g: b_bot[1],
-                        b: b_bot[2],
-                        a: b_bot[3],
-                    },
-                },
-            ];
-            if let Ok(sc) =
-                rt.CreateGradientStopCollection(&b_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            {
-                let gp = if is_horiz {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: ox, y: oy },
-                        endPoint: D2D_POINT_2F { x: ox + pw, y: oy },
-                    }
-                } else {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                        endPoint: D2D_POINT_2F { x: 0.0, y: oy + ph },
-                    }
-                };
-                if let Ok(bb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                    rt.DrawRoundedRectangle(&panel_rr, &bb, 1.15, None);
-                }
-            }
+                None,
+            );
 
             let white_b = rt.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
@@ -882,7 +1117,7 @@ impl StartMenuWindow {
                     );
                 }
                 let search_text = if self.query.is_empty() {
-                    "Cerca app...".to_string()
+                    "Cerca app o sul web con Brave...".to_string()
                 } else {
                     format!("{}│", self.query)
                 };
@@ -940,7 +1175,9 @@ impl StartMenuWindow {
                         right: left + cell_w - 6.0,
                         bottom: top + 70.0,
                     };
-                    if self.hovered == Some(StartHit::Pinned(i)) {
+                    let tile_hovered = self.hovered == Some(StartHit::Pinned(i))
+                        || self.hovered == Some(StartHit::PinnedUnpin(i));
+                    if tile_hovered {
                         if let Ok(hb) = &hover_b {
                             rt.FillRoundedRectangle(
                                 &D2D1_ROUNDED_RECT {
@@ -961,11 +1198,13 @@ impl StartMenuWindow {
                         right: icx + 16.0,
                         bottom: icy + 16.0,
                     };
-                    if let Some(bmp) = Self::get_bitmap(
+                    if let Some(bmp) = Self::get_bitmap_lazy(
                         rt,
                         &mut self.bitmap_cache,
                         &mut self.icon_cache,
                         &app.path,
+                        &mut icon_budget,
+                        &mut pending_icons,
                     ) {
                         rt.DrawBitmap(
                             &bmp,
@@ -990,6 +1229,52 @@ impl StartMenuWindow {
                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
                             DWRITE_MEASURING_MODE_NATURAL,
                         );
+                    }
+                    // Unpin `×` badge on tile hover for 1-click removal from Preferiti
+                    if tile_hovered {
+                        let ur = Self::pinned_unpin_rect(tr);
+                        let ucx = (ur.left + ur.right) * 0.5;
+                        let ucy = (ur.top + ur.bottom) * 0.5;
+                        let bg_a = if self.hovered == Some(StartHit::PinnedUnpin(i)) {
+                            0.36
+                        } else {
+                            0.18
+                        };
+                        if let Ok(ub) = rt.CreateSolidColorBrush(
+                            &D2D1_COLOR_F {
+                                r: 1.0,
+                                g: 1.0,
+                                b: 1.0,
+                                a: bg_a,
+                            },
+                            None,
+                        ) {
+                            rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: ucx, y: ucy },
+                                    radiusX: 8.5,
+                                    radiusY: 8.5,
+                                },
+                                &ub,
+                            );
+                        }
+                        if let Ok(wb) = &white_b {
+                            let d = 3.2;
+                            rt.DrawLine(
+                                D2D_POINT_2F { x: ucx - d, y: ucy - d },
+                                D2D_POINT_2F { x: ucx + d, y: ucy + d },
+                                wb,
+                                1.3,
+                                None,
+                            );
+                            rt.DrawLine(
+                                D2D_POINT_2F { x: ucx + d, y: ucy - d },
+                                D2D_POINT_2F { x: ucx - d, y: ucy + d },
+                                wb,
+                                1.3,
+                                None,
+                            );
+                        }
                     }
                 }
             }
@@ -1029,16 +1314,32 @@ impl StartMenuWindow {
                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                 );
 
+                if self.all_apps.is_empty() && !self.catalog.is_loaded() {
+                    if let Ok(mb) = &muted_b {
+                        let loading_w: Vec<u16> =
+                            OsStr::new("Caricamento app...").encode_wide().collect();
+                        rt.DrawText(
+                            &loading_w,
+                            &self.row_fmt,
+                            &D2D_RECT_F {
+                                left: ox + 24.0,
+                                top: vp_top + 6.0,
+                                right: ox + pw - 24.0,
+                                bottom: vp_top + 38.0,
+                            },
+                            mb,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+
                 let first_vis = (self.scroll_y / ROW_H).floor().max(0.0) as usize;
                 let max_vis = (((list_bot - vp_top) / ROW_H).ceil() as usize + 2)
-                    .min(self.filtered.len().saturating_sub(first_vis));
+                    .min(total_rows.saturating_sub(first_vis));
 
                 for offset in 0..max_vis {
                     let fi = first_vis + offset;
-                    let Some(&app_idx) = self.filtered.get(fi) else {
-                        break;
-                    };
-                    let app = &self.all_apps[app_idx];
                     let ry = vp_top + (fi as f32) * ROW_H - self.scroll_y;
                     let rr = D2D_RECT_F {
                         left: ox + 18.0,
@@ -1046,7 +1347,105 @@ impl StartMenuWindow {
                         right: ox + pw - 26.0,
                         bottom: ry + ROW_H - 2.0,
                     };
-                    if self.hovered == Some(StartHit::App(fi)) {
+
+                    if fi == self.filtered.len() && has_web_search {
+                        let is_primary = self.filtered.is_empty();
+                        if self.hovered == Some(StartHit::WebSearch) || is_primary {
+                            if let Ok(hb) = &hover_b {
+                                rt.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: rr,
+                                        radiusX: 10.0,
+                                        radiusY: 10.0,
+                                    },
+                                    hb,
+                                );
+                            }
+                        }
+                        let icx = rr.left + 20.0;
+                        let icy = (rr.top + rr.bottom) * 0.5;
+                        let dst = D2D_RECT_F {
+                            left: icx - 12.0,
+                            top: icy - 12.0,
+                            right: icx + 12.0,
+                            bottom: icy + 12.0,
+                        };
+                        let brave_bmp = self.brave_exe_path.as_deref().and_then(|s| {
+                            Self::get_bitmap_lazy(
+                                rt,
+                                &mut self.bitmap_cache,
+                                &mut self.icon_cache,
+                                s,
+                                &mut icon_budget,
+                                &mut pending_icons,
+                            )
+                        });
+                        if let Some(bmp) = brave_bmp {
+                            rt.DrawBitmap(
+                                &bmp,
+                                Some(&dst),
+                                1.0,
+                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                        } else if let Ok(ab) = &accent_b {
+                            rt.DrawEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: icx - 1.0, y: icy - 1.0 },
+                                    radiusX: 5.5,
+                                    radiusY: 5.5,
+                                },
+                                ab,
+                                1.7,
+                                None,
+                            );
+                            rt.DrawLine(
+                                D2D_POINT_2F { x: icx + 3.0, y: icy + 3.0 },
+                                D2D_POINT_2F { x: icx + 7.5, y: icy + 7.5 },
+                                ab,
+                                1.7,
+                                None,
+                            );
+                        }
+                        if let Ok(wb) = &white_b {
+                            let label = if is_primary {
+                                format!("Cerca \"{}\" su Brave  ↵", self.query.trim())
+                            } else {
+                                format!("Cerca \"{}\" su Brave", self.query.trim())
+                            };
+                            let nw: Vec<u16> = OsStr::new(&label).encode_wide().collect();
+                            rt.DrawText(
+                                &nw,
+                                &self.row_fmt,
+                                &D2D_RECT_F {
+                                    left: rr.left + 42.0,
+                                    top: rr.top,
+                                    right: rr.right - 10.0,
+                                    bottom: rr.bottom,
+                                },
+                                wb,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                        }
+                        continue;
+                    }
+
+                    let Some(&app_idx) = self.filtered.get(fi) else {
+                        break;
+                    };
+                    let app = &self.all_apps[app_idx];
+                    let row_hovered = matches!(
+                        self.hovered,
+                        Some(StartHit::App(h))
+                            | Some(StartHit::AppPin(h))
+                            | Some(StartHit::AppMenu(h))
+                            if h == fi
+                    );
+                    let is_pinned = pinned_paths.contains(&normalize_path(&app.launch_target))
+                        || pinned_names.contains(&app.name_lower);
+
+                    if row_hovered {
                         if let Ok(hb) = &hover_b {
                             rt.FillRoundedRectangle(
                                 &D2D1_ROUNDED_RECT {
@@ -1066,11 +1465,13 @@ impl StartMenuWindow {
                         right: icx + 12.0,
                         bottom: icy + 12.0,
                     };
-                    if let Some(bmp) = Self::get_bitmap(
+                    if let Some(bmp) = Self::get_bitmap_lazy(
                         rt,
                         &mut self.bitmap_cache,
                         &mut self.icon_cache,
-                        &app.path,
+                        &app.launch_target,
+                        &mut icon_budget,
+                        &mut pending_icons,
                     ) {
                         rt.DrawBitmap(
                             &bmp,
@@ -1079,7 +1480,21 @@ impl StartMenuWindow {
                             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                             None,
                         );
+                    } else if let Ok(cb) = &card_bg {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: dst,
+                                radiusX: 6.0,
+                                radiusY: 6.0,
+                            },
+                            cb,
+                        );
                     }
+                    let text_right = if row_hovered || is_pinned {
+                        rr.right - 72.0
+                    } else {
+                        rr.right - 10.0
+                    };
                     if let Ok(wb) = &white_b {
                         let nw: Vec<u16> = OsStr::new(&app.name).encode_wide().collect();
                         rt.DrawText(
@@ -1088,13 +1503,77 @@ impl StartMenuWindow {
                             &D2D_RECT_F {
                                 left: rr.left + 42.0,
                                 top: rr.top,
-                                right: rr.right - 10.0,
+                                right: text_right,
                                 bottom: rr.bottom,
                             },
                             wb,
                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
                             DWRITE_MEASURING_MODE_NATURAL,
                         );
+                    }
+
+                    // Inline 1-click Star (Preferiti) button — always shown when pinned, shown on hover for all apps
+                    if is_pinned || row_hovered {
+                        let pin_r = Self::app_pin_rect(rr);
+                        if self.hovered == Some(StartHit::AppPin(fi)) {
+                            if let Ok(hb) = &hover_b {
+                                rt.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: pin_r,
+                                        radiusX: 8.0,
+                                        radiusY: 8.0,
+                                    },
+                                    hb,
+                                );
+                            }
+                        }
+                        let star = if is_pinned { "★" } else { "☆" };
+                        let star_b = if is_pinned { &accent_b } else { &muted_b };
+                        if let Ok(sb) = star_b {
+                            let sw: Vec<u16> = OsStr::new(star).encode_wide().collect();
+                            rt.DrawText(
+                                &sw,
+                                &self.btn_fmt,
+                                &pin_r,
+                                sb,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                        }
+                    }
+
+                    // Inline `⋯` menu button on row hover (pin + hide without guessing right-click)
+                    if row_hovered {
+                        let menu_r = Self::app_menu_rect(rr);
+                        if self.hovered == Some(StartHit::AppMenu(fi)) {
+                            if let Ok(hb) = &hover_b {
+                                rt.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: menu_r,
+                                        radiusX: 8.0,
+                                        radiusY: 8.0,
+                                    },
+                                    hb,
+                                );
+                            }
+                        }
+                        if let Ok(mb) = &muted_b {
+                            let mcx = (menu_r.left + menu_r.right) * 0.5;
+                            let mcy = (menu_r.top + menu_r.bottom) * 0.5;
+                            for dx in [-4.5_f32, 0.0, 4.5] {
+                                rt.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: D2D_POINT_2F {
+                                            x: mcx + dx,
+                                            y: mcy,
+                                        },
+                                        radiusX: 1.4,
+                                        radiusY: 1.4,
+                                    },
+                                    mb,
+                                );
+                            }
+                        }
                     }
                 }
 
@@ -1103,7 +1582,7 @@ impl StartMenuWindow {
                 // Thin scrollbar
                 if max_s > 0.0 {
                     let vp_h = (list_bot - vp_top).max(40.0);
-                    let total_h = (self.filtered.len() as f32) * ROW_H + 8.0;
+                    let total_h = (total_rows as f32) * ROW_H + 8.0;
                     let thumb_h = (vp_h * (vp_h / total_h)).clamp(28.0, vp_h);
                     let thumb_y = vp_top + (vp_h - thumb_h) * (self.scroll_y / max_s);
                     if let Ok(sb) = rt.CreateSolidColorBrush(
@@ -1321,10 +1800,147 @@ impl StartMenuWindow {
                 }
             }
 
+            // 9. Right-click App Context Menu (Pin/Unpin + Hide from Start)
+            if let Some(ctx) = &self.ctx_menu {
+                if let Ok(sh) = rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.36,
+                    },
+                    None,
+                ) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: ctx.rect.left - 3.0,
+                                top: ctx.rect.top - 1.0,
+                                right: ctx.rect.right + 3.0,
+                                bottom: ctx.rect.bottom + 5.0,
+                            },
+                            radiusX: 14.0,
+                            radiusY: 14.0,
+                        },
+                        &sh,
+                    );
+                }
+                if let Ok(pb) = rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 0.09,
+                        g: 0.10,
+                        b: 0.14,
+                        a: 0.97,
+                    },
+                    None,
+                ) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: ctx.rect,
+                            radiusX: 12.0,
+                            radiusY: 12.0,
+                        },
+                        &pb,
+                    );
+                }
+                if let Ok(db) = &div_b {
+                    rt.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: ctx.rect,
+                            radiusX: 12.0,
+                            radiusY: 12.0,
+                        },
+                        db,
+                        1.0,
+                        None,
+                    );
+                }
+
+                let pin_lbl = if ctx.is_pinned {
+                    "Rimuovi dai Preferiti"
+                } else {
+                    "Aggiungi ai Preferiti"
+                };
+                let items = [pin_lbl, "Nascondi dallo Start"];
+                for (i, lbl) in items.iter().enumerate() {
+                    let r = Self::ctx_item_rect(ctx.rect, i);
+                    if self.hovered == Some(StartHit::CtxItem(i)) {
+                        if let Ok(hb) = &hover_b {
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: r,
+                                    radiusX: 8.0,
+                                    radiusY: 8.0,
+                                },
+                                hb,
+                            );
+                        }
+                    }
+                    if let Ok(wb) = &white_b {
+                        let lw: Vec<u16> = OsStr::new(lbl).encode_wide().collect();
+                        rt.DrawText(
+                            &lw,
+                            &self.ctx_fmt,
+                            &D2D_RECT_F {
+                                left: r.left + 12.0,
+                                top: r.top,
+                                right: r.right - 10.0,
+                                bottom: r.bottom,
+                            },
+                            wb,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+            }
+
             let _ = rt.EndDraw(None, None);
         }
 
         surf.present(self.hwnd, self.pos_x, self.pos_y);
+
+        if pending_icons {
+            if !self.lazy_timer_running {
+                self.lazy_timer_running = true;
+                unsafe {
+                    SetTimer(self.hwnd, TIMER_LAZY_ICONS, 16, None);
+                }
+            }
+        } else {
+            self.stop_lazy_timer();
+        }
+    }
+}
+
+fn find_brave_exe() -> Option<PathBuf> {
+    let mut candidates = vec![
+        PathBuf::from(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe"),
+    ];
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(
+            Path::new(&local).join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        );
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+fn build_brave_search_url(query: &str) -> String {
+    let trimmed = query.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        trimmed.to_string()
+    } else {
+        format!("https://search.brave.com/search?q={}", url_encode(trimmed))
+    }
+}
+
+fn open_brave_search(query: &str) {
+    let url = build_brave_search_url(query);
+    if let Some(brave) = find_brave_exe() {
+        launch_app(&brave.to_string_lossy(), &url);
+    } else {
+        launch_app(&url, "");
     }
 }
 
@@ -1355,66 +1971,6 @@ pub fn open_native_windows_start() {
     }
 }
 
-fn scan_start_menu_apps() -> Vec<StartApp> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(pd) = std::env::var("ProgramData") {
-        roots.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-    if let Ok(ad) = std::env::var("APPDATA") {
-        roots.push(PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-
-    let mut seen = HashSet::new();
-    let mut apps = Vec::new();
-    for root in roots {
-        collect_lnk_recursive(&root, &mut seen, &mut apps, 0);
-    }
-    apps.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
-    apps
-}
-
-fn collect_lnk_recursive(
-    dir: &Path,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<StartApp>,
-    depth: u8,
-) {
-    if depth > 4 {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_lnk_recursive(&path, seen, out, depth + 1);
-        } else if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("lnk"))
-            .unwrap_or(false)
-        {
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let lower = stem.to_lowercase();
-            if lower.contains("uninstall") || lower.contains("disinstall") || lower.contains("readme")
-            {
-                continue;
-            }
-            if seen.insert(lower.clone()) {
-                out.push(StartApp {
-                    name: stem.to_string(),
-                    name_lower: lower,
-                    path: path.to_string_lossy().to_string(),
-                    args: String::new(),
-                });
-            }
-        }
-    }
-}
-
 unsafe extern "system" fn start_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1440,6 +1996,12 @@ unsafe extern "system" fn start_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TIMER => {
+            if wparam.0 == TIMER_LAZY_ICONS && sm.visible {
+                sm.render();
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -1457,6 +2019,12 @@ unsafe extern "system" fn start_wnd_proc(
             sm.on_left_up(x, y);
             LRESULT(0)
         }
+        WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            sm.on_right_up(x, y);
+            LRESULT(0)
+        }
         WM_CHAR => {
             sm.on_char(wparam.0 as u32);
             LRESULT(0)
@@ -1466,5 +2034,22 @@ unsafe extern "system" fn start_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brave_search_url_encodes_query_and_preserves_direct_urls() {
+        assert_eq!(
+            build_brave_search_url("meteo roma oggi"),
+            "https://search.brave.com/search?q=meteo%20roma%20oggi"
+        );
+        assert_eq!(
+            build_brave_search_url("https://github.com/rust-lang/rust"),
+            "https://github.com/rust-lang/rust"
+        );
     }
 }

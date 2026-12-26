@@ -3,6 +3,8 @@ use crate::system::audio_mixer::{
 };
 use crate::core::config::{AccentColor, BackgroundStyle};
 use crate::core::layered::{build_fluid_pill_geometry, trim_working_set, LayeredSurface};
+use crate::core::win_utils::primary_monitor_rect;
+use crate::ui::chrome::{draw_surface, SurfaceSpec};
 use crate::system::net_bt::{
     list_bluetooth_devices, list_wifi_networks, query_airplane_mode, query_connected_ssid,
     query_ethernet_status, query_radio_states, set_radio_enabled, wifi_connect, wifi_disconnect,
@@ -16,12 +18,9 @@ use std::process::Command;
 use windows::core::w;
 use windows::Devices::Radios::RadioKind;
 use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
-};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1DCRenderTarget, ID2D1Factory, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -942,202 +941,43 @@ impl ControlCenterWindow {
                 a: 0.0,
             }));
 
-            // 1. Soft shadow
-            for (spread, y_off, alpha) in [(8.0, 6.0, 0.14), (4.0, 3.5, 0.24), (1.5, 1.5, 0.30)] {
-                if let Ok(sh) = rt.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: alpha,
-                    },
-                    None,
-                ) {
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: ox - spread,
-                                top: oy - spread + y_off,
-                                right: ox + pw + spread,
-                                bottom: oy + ph + spread + y_off,
-                            },
-                            radiusX: radius + spread * 0.4,
-                            radiusY: radius + spread * 0.4,
-                        },
-                        &sh,
-                    );
-                }
-            }
-
-            let panel_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: ox + 0.5,
-                    top: oy + 0.5,
-                    right: ox + pw - 0.5,
-                    bottom: oy + ph - 0.5,
-                },
-                radiusX: radius,
-                radiusY: radius,
-            };
-
-            // 2. Background gradient matching Top Island theme
-            let (c_top, c_mid, c_bot, b_top, b_bot, liquid_sheen, is_horiz) = self
-                .bg_style
-                .resolved_gradient(self.bg_style_end, self.bg_opacity.max(0.84));
-            let alpha_boost = if matches!(
+            // 1-3. Unified Surface Material (supports Classic / Frosted / LiquidGlass + Fluid geometry)
+            let cc_alpha = if matches!(
                 self.bg_style,
                 BackgroundStyle::LiquidDark | BackgroundStyle::LiquidLight | BackgroundStyle::LiquidGlass
             ) {
-                0.0
+                self.bg_opacity.max(0.84)
             } else {
-                0.06
+                (self.bg_opacity.max(0.84) + 0.06).min(0.97)
             };
-            let bg_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: c_top[0],
-                        g: c_top[1],
-                        b: c_top[2],
-                        a: (c_top[3] + alpha_boost).min(0.97),
+            draw_surface(
+                rt,
+                Some(&self.d2d_factory),
+                &SurfaceSpec {
+                    rect: D2D_RECT_F {
+                        left: ox + 0.5,
+                        top: oy + 0.5,
+                        right: ox + pw - 0.5,
+                        bottom: oy + ph - 0.5,
                     },
+                    radius,
+                    screen_rect: RECT {
+                        left: self.pos_x + ox.round() as i32,
+                        top: self.pos_y + oy.round() as i32,
+                        right: self.pos_x + (ox + pw).round() as i32,
+                        bottom: self.pos_y + (oy + ph).round() as i32,
+                    },
+                    monitor_rect: primary_monitor_rect(),
+                    bg_style: self.bg_style,
+                    bg_style_end: self.bg_style_end,
+                    opacity: cc_alpha,
+                    accent_rgb: self.accent.rgb(),
+                    cursor_local: None,
+                    flush_top: false,
+                    draw_shadow: true,
                 },
-                D2D1_GRADIENT_STOP {
-                    position: 0.5,
-                    color: D2D1_COLOR_F {
-                        r: c_mid[0],
-                        g: c_mid[1],
-                        b: c_mid[2],
-                        a: (c_mid[3] + alpha_boost).min(0.97),
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: c_bot[0],
-                        g: c_bot[1],
-                        b: c_bot[2],
-                        a: (c_bot[3] + alpha_boost).min(0.98),
-                    },
-                },
-            ];
-            if let Ok(sc) =
-                rt.CreateGradientStopCollection(&bg_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            {
-                let gp = if is_horiz {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: ox, y: oy },
-                        endPoint: D2D_POINT_2F { x: ox + pw, y: oy },
-                    }
-                } else {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                        endPoint: D2D_POINT_2F { x: 0.0, y: oy + ph },
-                    }
-                };
-                if let Ok(bg) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                    if let Some(fg) = &fluid_geo {
-                        rt.FillGeometry(fg, &bg, None);
-                    } else {
-                        rt.FillRoundedRectangle(&panel_rr, &bg);
-                    }
-                }
-            }
-
-            // 2b. Luminous top-edge liquid glass reflection
-            if liquid_sheen {
-                let sheen_stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.16,
-                        },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.35,
-                        color: D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.03,
-                        },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.0,
-                        },
-                    },
-                ];
-                if let Ok(sc) = rt.CreateGradientStopCollection(
-                    &sheen_stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                ) {
-                    let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: oy + 1.0 },
-                        endPoint: D2D_POINT_2F {
-                            x: 0.0,
-                            y: oy + ph * 0.38,
-                        },
-                    };
-                    if let Ok(sb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                        rt.FillRoundedRectangle(&panel_rr, &sb);
-                    }
-                }
-            }
-
-            // 3. Top-lit specular border matching Top Island theme
-            let border_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: b_top[0],
-                        g: b_top[1],
-                        b: b_top[2],
-                        a: b_top[3],
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: b_bot[0],
-                        g: b_bot[1],
-                        b: b_bot[2],
-                        a: b_bot[3],
-                    },
-                },
-            ];
-            if let Ok(sc) = rt.CreateGradientStopCollection(
-                &border_stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            ) {
-                let gp = if is_horiz {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: ox, y: oy },
-                        endPoint: D2D_POINT_2F { x: ox + pw, y: oy },
-                    }
-                } else {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                        endPoint: D2D_POINT_2F { x: 0.0, y: oy + ph },
-                    }
-                };
-                if let Ok(bb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                    if let Some(fg) = &fluid_geo {
-                        rt.DrawGeometry(fg, &bb, 1.25, None);
-                    } else {
-                        rt.DrawRoundedRectangle(&panel_rr, &bb, 1.1, None);
-                    }
-                }
-            }
+                fluid_geo.as_ref(),
+            );
 
             let tile_bg = rt.CreateSolidColorBrush(
                 &D2D1_COLOR_F {

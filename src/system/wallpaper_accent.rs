@@ -105,7 +105,7 @@ impl WallpaperAccentWatcher {
 }
 
 /// Queries the current Windows desktop wallpaper path, falling back to TranscodedWallpaper.
-fn get_current_wallpaper_path() -> Option<PathBuf> {
+pub fn get_current_wallpaper_path() -> Option<PathBuf> {
     let mut buf = [0u16; 520];
     let ok = unsafe {
         SystemParametersInfoW(

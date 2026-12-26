@@ -1,10 +1,13 @@
+pub mod apps_catalog;
 pub mod audio_mixer;
 pub mod audio_viz;
+pub mod explorer_selection;
 pub mod gcal;
 pub mod gcal_api;
 pub mod lyrics;
 pub mod media;
 pub mod net_bt;
+pub mod quicklook_loader;
 pub mod sys_monitor;
 pub mod taskbar;
 pub mod touchpad;

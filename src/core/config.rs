@@ -31,6 +31,42 @@ pub struct PinnedApp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum SurfaceMode {
+    Classic,
+    Frosted,
+    LiquidGlass,
+}
+
+impl Default for SurfaceMode {
+    fn default() -> Self {
+        Self::Classic
+    }
+}
+
+fn default_liquid_refraction() -> f32 {
+    0.68
+}
+
+/// Bundled surface material settings shared across Dock, Top Island, PixelPerch, and all popups.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceStyleCfg {
+    pub mode: SurfaceMode,
+    pub refraction: f32,
+    pub cursor_specular: bool,
+}
+
+impl Default for SurfaceStyleCfg {
+    fn default() -> Self {
+        Self {
+            mode: SurfaceMode::Classic,
+            refraction: default_liquid_refraction(),
+            cursor_specular: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BackgroundStyle {
     Obsidian,
     LiquidDark,
@@ -408,6 +444,7 @@ impl ThemePreset {
             }
             ThemePreset::LiquidGlass => {
                 cfg.appearance.bg_style = BackgroundStyle::LiquidGlass;
+                cfg.appearance.surface_mode = SurfaceMode::LiquidGlass;
                 cfg.appearance.bg_opacity = 0.82;
                 cfg.appearance.accent_color = AccentColor::Ice;
                 cfg.appearance.border_aurora = false;
@@ -488,9 +525,23 @@ pub struct AppearanceConfig {
     pub bg_style: BackgroundStyle,
     #[serde(default)]
     pub bg_style_end: Option<BackgroundStyle>,
+    #[serde(default)]
+    pub surface_mode: SurfaceMode,
+    #[serde(default = "default_liquid_refraction")]
+    pub liquid_refraction: f32,
+    #[serde(default = "default_true")]
+    pub liquid_cursor_specular: bool,
 }
 
 impl AppearanceConfig {
+    /// Returns the global surface material settings (Classic / Frosted / LiquidGlass).
+    pub fn surface_cfg(&self) -> SurfaceStyleCfg {
+        SurfaceStyleCfg {
+            mode: self.surface_mode,
+            refraction: self.liquid_refraction.clamp(0.0, 1.0),
+            cursor_specular: self.liquid_cursor_specular,
+        }
+    }
     /// Returns `AccentColor::Wallpaper` when dynamic Material You accent is enabled,
     /// otherwise the manually chosen global accent color.
     pub fn effective_accent(&self) -> AccentColor {
@@ -539,6 +590,9 @@ impl Default for AppearanceConfig {
             wallpaper_accent_auto_refresh: true,
             bg_style: BackgroundStyle::Obsidian,
             bg_style_end: None,
+            surface_mode: SurfaceMode::Classic,
+            liquid_refraction: default_liquid_refraction(),
+            liquid_cursor_specular: true,
         }
     }
 }
@@ -1032,6 +1086,10 @@ pub struct StartMenuConfig {
     pub show_all_apps: bool,
     #[serde(default = "default_true")]
     pub show_footer: bool,
+    #[serde(default = "default_true")]
+    pub hide_system_utilities: bool,
+    #[serde(default)]
+    pub hidden_apps: Vec<String>,
 }
 
 impl Default for StartMenuConfig {
@@ -1050,6 +1108,8 @@ impl Default for StartMenuConfig {
             show_pinned: true,
             show_all_apps: true,
             show_footer: true,
+            hide_system_utilities: true,
+            hidden_apps: Vec::new(),
         }
     }
 }
@@ -1107,6 +1167,18 @@ impl Default for AltTabConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickLookConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for QuickLookConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DockConfig {
     #[serde(default)]
     pub appearance: AppearanceConfig,
@@ -1124,6 +1196,8 @@ pub struct DockConfig {
     pub start_menu: StartMenuConfig,
     #[serde(default)]
     pub alt_tab: AltTabConfig,
+    #[serde(default)]
+    pub quicklook: QuickLookConfig,
     #[serde(default)]
     pub pinned: Vec<PinnedApp>,
 }
@@ -1328,6 +1402,7 @@ impl DockConfig {
             sticky_note: StickyNoteConfig::default(),
             start_menu: StartMenuConfig::default(),
             alt_tab: AltTabConfig::default(),
+            quicklook: QuickLookConfig::default(),
             pinned,
         }
     }
@@ -1348,11 +1423,11 @@ impl DockConfig {
 
     pub fn toggle_pin(&mut self, name: &str, exe_path: &str) -> bool {
         let norm = normalize_path(exe_path);
-        if let Some(idx) = self
-            .pinned
-            .iter()
-            .position(|p| normalize_path(&p.exe_path) == norm)
-        {
+        let name_norm = name.trim().to_lowercase();
+        if let Some(idx) = self.pinned.iter().position(|p| {
+            normalize_path(&p.exe_path) == norm
+                || (!name_norm.is_empty() && p.name.trim().to_lowercase() == name_norm)
+        }) {
             self.pinned.remove(idx);
             let _ = self.save();
             false
@@ -1389,5 +1464,35 @@ mod tests {
         let json = r#"{"enabled": true, "notch_style": "pixel_perch"}"#;
         let parsed: TopIslandConfig = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.notch_style, NotchStyle::PixelPerch);
+    }
+
+    #[test]
+    fn appearance_config_defaults_surface_mode_to_classic() {
+        let parsed: AppearanceConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed.surface_mode, SurfaceMode::Classic);
+        assert!(parsed.liquid_cursor_specular);
+        assert!((parsed.liquid_refraction - 0.68).abs() < 1e-4);
+
+        let lg: AppearanceConfig =
+            serde_json::from_str(r#"{"surface_mode":"liquid_glass","liquid_refraction":0.85}"#)
+                .unwrap();
+        assert_eq!(lg.surface_mode, SurfaceMode::LiquidGlass);
+        assert!((lg.liquid_refraction - 0.85).abs() < 1e-4);
+    }
+
+    #[test]
+    fn quicklook_config_defaults_to_enabled_for_legacy_json() {
+        let parsed: DockConfig = serde_json::from_str("{}").unwrap();
+        assert!(parsed.quicklook.enabled);
+
+        let disabled: QuickLookConfig = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        assert!(!disabled.enabled);
+    }
+
+    #[test]
+    fn start_menu_config_defaults_filter_and_hidden_apps_for_legacy_json() {
+        let parsed: StartMenuConfig = serde_json::from_str("{}").unwrap();
+        assert!(parsed.hide_system_utilities);
+        assert!(parsed.hidden_apps.is_empty());
     }
 }

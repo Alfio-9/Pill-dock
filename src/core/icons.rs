@@ -43,6 +43,10 @@ impl IconCache {
         }
     }
 
+    pub fn is_cached(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
     pub fn get_or_load(
         &mut self,
         key: &str,
@@ -65,6 +69,13 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 fn extract_icon(exe_path: &str, hwnd: Option<HWND>) -> Option<IconData> {
+    // 0. Native shell:AppsFolder\<AUMID> entry (Win32 + UWP / Microsoft Store)
+    if exe_path.len() >= 17 && exe_path[..17].eq_ignore_ascii_case("shell:AppsFolder\\") {
+        if let Some(data) = extract_via_shell_item(exe_path, 64) {
+            return Some(data);
+        }
+    }
+
     // 1. If this is a Microsoft Store App Execution Alias (e.g. WindowsApps\wt.exe),
     //    resolve its AUMID from the reparse point and fetch the crisp Store icon from shell:AppsFolder.
     if exe_path.to_lowercase().contains("\\windowsapps\\") {
@@ -170,19 +181,27 @@ fn resolve_app_exec_alias(path: &str) -> Option<(String, String)> {
     }
 }
 
+/// Extracts a high-resolution shell icon (e.g. 128x128) for any file or folder path,
+/// falling back to `SHGetFileInfoW` if `IShellItemImageFactory` is unavailable.
+pub fn extract_shell_icon(path: &str, size_px: i32) -> Option<IconData> {
+    if path.is_empty() {
+        return None;
+    }
+    extract_via_shell_item(path, size_px).or_else(|| extract_from_path(path))
+}
+
 fn extract_via_shell_item(parsing_name: &str, size_px: i32) -> Option<IconData> {
     unsafe {
         let wide = to_wide(parsing_name);
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        let sz = SIZE {
+            cx: size_px,
+            cy: size_px,
+        };
         let hbmp = factory
-            .GetImage(
-                SIZE {
-                    cx: size_px,
-                    cy: size_px,
-                },
-                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
-            )
+            .GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
+            .or_else(|_| factory.GetImage(sz, SIIGBF_BIGGERSIZEOK))
             .ok()?;
         let data = hbitmap_to_bgra(hbmp, None);
         let _ = DeleteObject(HGDIOBJ(hbmp.0));

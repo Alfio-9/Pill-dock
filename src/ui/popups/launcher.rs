@@ -1,11 +1,9 @@
 use crate::core::icons::IconCache;
 use crate::core::layered::{build_fluid_pill_geometry, trim_working_set, LayeredSurface};
-use crate::system::windows_tracker::launch_app;
+use crate::system::apps_catalog::{launch_catalog_app, SharedAppsCatalog};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs;
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -70,8 +68,9 @@ pub struct LauncherWindow {
     icon_cache: IconCache,
     bitmap_cache: HashMap<String, ID2D1Bitmap>,
 
+    apps_catalog: SharedAppsCatalog,
     catalog: Vec<LauncherEntry>,
-    catalog_loaded: bool,
+    catalog_synced: bool,
     results: Vec<LauncherEntry>,
     query: String,
     selected: usize,
@@ -92,6 +91,7 @@ impl LauncherWindow {
         d2d_factory: ID2D1Factory,
         rt: ID2D1DCRenderTarget,
         dwrite: IDWriteFactory,
+        apps_catalog: SharedAppsCatalog,
     ) -> windows::core::Result<Box<Self>> {
         let make_fmt = |size: f32, weight, align| unsafe {
             let f = dwrite.CreateTextFormat(
@@ -126,8 +126,9 @@ impl LauncherWindow {
             surface: None,
             icon_cache: IconCache::new(),
             bitmap_cache: HashMap::new(),
+            apps_catalog,
             catalog: Vec::new(),
-            catalog_loaded: false,
+            catalog_synced: false,
             results: Vec::new(),
             query: String::new(),
             selected: 0,
@@ -182,10 +183,18 @@ impl LauncherWindow {
         }
     }
 
+    pub fn on_catalog_ready(&mut self) {
+        self.catalog = build_launcher_entries(&self.apps_catalog);
+        self.catalog_synced = true;
+        if self.visible && !self.query.is_empty() {
+            self.update_results();
+        }
+    }
+
     pub fn show(&mut self, monitor_rect: RECT) {
-        if !self.catalog_loaded {
-            self.catalog = index_installed_apps();
-            self.catalog_loaded = true;
+        if !self.catalog_synced {
+            self.catalog = build_launcher_entries(&self.apps_catalog);
+            self.catalog_synced = self.apps_catalog.is_loaded();
         }
         self.query.clear();
         self.results.clear();
@@ -343,7 +352,7 @@ impl LauncherWindow {
         self.hide();
         match entry.kind {
             EntryKind::App { path, args } => {
-                launch_app(&path, &args);
+                launch_catalog_app(&path, &args);
             }
             EntryKind::CalcResult(val) => {
                 // Keep result visible in query if user wants, or launch calc
@@ -952,7 +961,7 @@ impl LauncherWindow {
     }
 }
 
-fn index_installed_apps() -> Vec<LauncherEntry> {
+fn build_launcher_entries(shared: &SharedAppsCatalog) -> Vec<LauncherEntry> {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
 
@@ -960,9 +969,7 @@ fn index_installed_apps() -> Vec<LauncherEntry> {
     let builtins = [
         ("Impostazioni", "ms-settings:", "", "Sistema", r"C:\Windows\System32\imageres.dll"),
         ("Esplora file", r"C:\Windows\explorer.exe", "", "Sistema", r"C:\Windows\explorer.exe"),
-        ("Calcolatrice", "calc.exe", "", "App", r"C:\Windows\System32\calc.exe"),
         ("Gestione attività", "taskmgr.exe", "", "Sistema", r"C:\Windows\System32\Taskmgr.exe"),
-        ("Blocco note", "notepad.exe", "", "App", r"C:\Windows\System32\notepad.exe"),
         ("Blocca PC", "rundll32.exe", "user32.dll,LockWorkStation", "Comando", ""),
         ("Riavvia PC", "shutdown.exe", "/r /t 0", "Comando", ""),
         ("Spegni PC", "shutdown.exe", "/s /t 0", "Comando", ""),
@@ -981,71 +988,25 @@ fn index_installed_apps() -> Vec<LauncherEntry> {
         });
     }
 
-    // Scan Start Menu Programs (all users + current user)
-    let mut roots = Vec::new();
-    if let Ok(pd) = std::env::var("ProgramData") {
-        roots.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-    if let Ok(ad) = std::env::var("APPDATA") {
-        roots.push(PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-
-    for root in roots {
-        scan_lnk_dir(&root, 0, &mut seen, &mut entries);
+    for app in shared.snapshot() {
+        if app.is_noise {
+            continue;
+        }
+        if seen.insert(app.name_lower.clone()) {
+            entries.push(LauncherEntry {
+                name: app.name,
+                name_lower: app.name_lower,
+                subtitle: "App".to_string(),
+                icon_path: app.launch_target.clone(),
+                kind: EntryKind::App {
+                    path: app.launch_target,
+                    args: String::new(),
+                },
+            });
+        }
     }
 
     entries
-}
-
-fn scan_lnk_dir(
-    dir: &Path,
-    depth: usize,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<LauncherEntry>,
-) {
-    if depth > 4 {
-        return;
-    }
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            scan_lnk_dir(&path, depth + 1, seen, out);
-        } else if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("lnk"))
-            .unwrap_or(false)
-        {
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let lower = stem.to_lowercase();
-            if lower.contains("uninstall")
-                || lower.contains("disinstalla")
-                || lower.contains("readme")
-                || lower.contains("website")
-                || lower.contains("help")
-            {
-                continue;
-            }
-            if seen.insert(lower.clone()) {
-                let pstr = path.to_string_lossy().to_string();
-                out.push(LauncherEntry {
-                    name: stem.to_string(),
-                    name_lower: lower,
-                    subtitle: "App".to_string(),
-                    icon_path: pstr.clone(),
-                    kind: EntryKind::App {
-                        path: pstr,
-                        args: String::new(),
-                    },
-                });
-            }
-        }
-    }
 }
 
 /// Tiny safe recursive-descent arithmetic evaluator (`+`, `-`, `*`, `/`, `(`, `)`).

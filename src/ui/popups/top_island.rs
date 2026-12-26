@@ -15,6 +15,7 @@ use crate::system::sys_monitor::{SysMonitor, WeatherData, WeatherKind, WeatherSe
 use crate::ui::popups::timer_popup::TimerSnapshot;
 use crate::system::tray_apps::{list_running_tray_apps, terminate_process_by_pid, BgTrayApp};
 use crate::system::windows_tracker::{is_fullscreen_active, is_game_active, launch_app};
+use crate::ui::chrome::{draw_surface, SurfaceSpec};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -24,13 +25,12 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, 
 use windows::Win32::Storage::FileSystem::GetLogicalDrives;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
-    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT,
+    D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -1734,195 +1734,35 @@ impl TopIslandWindow {
                 a: 0.0,
             }));
 
-            // 1. Soft drop shadow
-            for (spread, y_off, alpha) in [(3.5, 2.5, 0.16), (1.5, 1.5, 0.26)] {
-                if let Ok(sh) = rt.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: alpha,
+            // 1-3. Unified Surface Material (Classic / Frosted / LiquidGlass + shadows + specular rim)
+            draw_surface(
+                rt,
+                Some(&self.d2d_factory),
+                &SurfaceSpec {
+                    rect: D2D_RECT_F {
+                        left: ox + 0.5,
+                        top: oy + 0.5,
+                        right: ox + pw - 0.5,
+                        bottom: oy + ph - 0.5,
                     },
-                    None,
-                ) {
-                    let sh_h = ph + spread * 2.0;
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: ox - spread,
-                                top: oy - spread + y_off,
-                                right: ox + pw + spread,
-                                bottom: oy + ph + spread + y_off,
-                            },
-                            radiusX: sh_h * 0.5,
-                            radiusY: sh_h * 0.5,
-                        },
-                        &sh,
-                    );
-                }
-            }
-
-            let pill_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: ox + 0.5,
-                    top: oy + 0.5,
-                    right: ox + pw - 0.5,
-                    bottom: oy + ph - 0.5,
+                    radius: (radius - 0.5).max(1.0),
+                    screen_rect: RECT {
+                        left: self.pos_x + ox.round() as i32,
+                        top: self.pos_y + oy.round() as i32,
+                        right: self.pos_x + (ox + pw).round() as i32,
+                        bottom: self.pos_y + (oy + ph).round() as i32,
+                    },
+                    monitor_rect: self.monitor_rect,
+                    bg_style: self.bg_style,
+                    bg_style_end: self.bg_style_end,
+                    opacity: self.bg_opacity,
+                    accent_rgb: self.accent.rgb(),
+                    cursor_local: None,
+                    flush_top: false,
+                    draw_shadow: true,
                 },
-                radiusX: radius - 0.5,
-                radiusY: radius - 0.5,
-            };
-
-            // 2. Dynamic background gradient (single vertical or 2-color horizontal L->R)
-            let (c_top, c_mid, c_bot, b_top, b_bot, liquid_sheen, is_horiz) =
-                self.bg_style.resolved_gradient(self.bg_style_end, self.bg_opacity);
-            let bg_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: c_top[0],
-                        g: c_top[1],
-                        b: c_top[2],
-                        a: c_top[3],
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.5,
-                    color: D2D1_COLOR_F {
-                        r: c_mid[0],
-                        g: c_mid[1],
-                        b: c_mid[2],
-                        a: c_mid[3],
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: c_bot[0],
-                        g: c_bot[1],
-                        b: c_bot[2],
-                        a: c_bot[3],
-                    },
-                },
-            ];
-            if let Ok(sc) =
-                rt.CreateGradientStopCollection(&bg_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            {
-                let gp = if is_horiz {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: ox, y: oy },
-                        endPoint: D2D_POINT_2F { x: ox + pw, y: oy },
-                    }
-                } else {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                        endPoint: D2D_POINT_2F { x: 0.0, y: oy + ph },
-                    }
-                };
-                if let Ok(bg) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                    rt.FillRoundedRectangle(&pill_rr, &bg);
-                }
-            }
-
-            if liquid_sheen {
-                let sheen_stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.16,
-                        },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.5,
-                        color: D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.03,
-                        },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: D2D1_COLOR_F {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: 0.0,
-                        },
-                    },
-                ];
-                if let Ok(sc) = rt.CreateGradientStopCollection(
-                    &sheen_stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                ) {
-                    let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: oy + 1.0 },
-                        endPoint: D2D_POINT_2F {
-                            x: 0.0,
-                            y: oy + ph * 0.55,
-                        },
-                    };
-                    if let Ok(sb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                        let inner_rr = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: ox + 2.0,
-                                top: oy + 1.5,
-                                right: ox + pw - 2.0,
-                                bottom: oy + ph - 2.0,
-                            },
-                            radiusX: (radius - 2.0).max(2.0),
-                            radiusY: (radius - 2.0).max(2.0),
-                        };
-                        rt.FillRoundedRectangle(&inner_rr, &sb);
-                    }
-                }
-            }
-
-            // 3. Top-lit 1px specular border
-            let border_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: b_top[0],
-                        g: b_top[1],
-                        b: b_top[2],
-                        a: b_top[3],
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: b_bot[0],
-                        g: b_bot[1],
-                        b: b_bot[2],
-                        a: b_bot[3],
-                    },
-                },
-            ];
-            if let Ok(sc) = rt.CreateGradientStopCollection(
-                &border_stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            ) {
-                let gp = if is_horiz {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: ox, y: oy },
-                        endPoint: D2D_POINT_2F { x: ox + pw, y: oy },
-                    }
-                } else {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                        endPoint: D2D_POINT_2F { x: 0.0, y: oy + ph },
-                    }
-                };
-                if let Ok(bb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                    rt.DrawRoundedRectangle(&pill_rr, &bb, 1.1, None);
-                }
-            }
+                None,
+            );
 
             // Dynamic Island Event Banner (Charger / Bluetooth / USB)
             if event_mode {
@@ -2922,116 +2762,35 @@ impl TopIslandWindow {
                 };
                 let vy = oy + ph + V_TRAY_GAP - (1.0 - p) * 14.0;
 
-                // Soft shadow
-                if let Ok(sh) = rt.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.24 * opacity,
+                // Unified surface for vertical background-apps drawer
+                draw_surface(
+                    rt,
+                    Some(&self.d2d_factory),
+                    &SurfaceSpec {
+                        rect: D2D_RECT_F {
+                            left: vx + 0.5,
+                            top: vy + 0.5,
+                            right: vx + vw - 0.5,
+                            bottom: vy + vh - 0.5,
+                        },
+                        radius: 16.0,
+                        screen_rect: RECT {
+                            left: self.pos_x + vx.round() as i32,
+                            top: self.pos_y + vy.round() as i32,
+                            right: self.pos_x + (vx + vw).round() as i32,
+                            bottom: self.pos_y + (vy + vh).round() as i32,
+                        },
+                        monitor_rect: self.monitor_rect,
+                        bg_style: self.bg_style,
+                        bg_style_end: self.bg_style_end,
+                        opacity: (self.bg_opacity * opacity).clamp(0.15, 0.98),
+                        accent_rgb: self.accent.rgb(),
+                        cursor_local: None,
+                        flush_top: false,
+                        draw_shadow: true,
                     },
                     None,
-                ) {
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: vx - 2.0,
-                                top: vy + 1.0,
-                                right: vx + vw + 2.0,
-                                bottom: vy + vh + 4.0,
-                            },
-                            radiusX: 18.0,
-                            radiusY: 18.0,
-                        },
-                        &sh,
-                    );
-                }
-
-                let drop_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: vx + 0.5,
-                        top: vy + 0.5,
-                        right: vx + vw - 0.5,
-                        bottom: vy + vh - 0.5,
-                    },
-                    radiusX: 16.0,
-                    radiusY: 16.0,
-                };
-                let drop_bg_stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: D2D1_COLOR_F {
-                            r: c_top[0],
-                            g: c_top[1],
-                            b: c_top[2],
-                            a: c_top[3] * opacity,
-                        },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.55,
-                        color: D2D1_COLOR_F {
-                            r: c_mid[0],
-                            g: c_mid[1],
-                            b: c_mid[2],
-                            a: c_mid[3] * opacity,
-                        },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: D2D1_COLOR_F {
-                            r: c_bot[0],
-                            g: c_bot[1],
-                            b: c_bot[2],
-                            a: c_bot[3] * opacity,
-                        },
-                    },
-                ];
-                if let Ok(sc) = rt.CreateGradientStopCollection(
-                    &drop_bg_stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                ) {
-                    let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: vy },
-                        endPoint: D2D_POINT_2F { x: 0.0, y: vy + vh },
-                    };
-                    if let Ok(bg) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                        rt.FillRoundedRectangle(&drop_rr, &bg);
-                    }
-                }
-                let drop_border_stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: D2D1_COLOR_F {
-                            r: b_top[0],
-                            g: b_top[1],
-                            b: b_top[2],
-                            a: b_top[3] * opacity,
-                        },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: D2D1_COLOR_F {
-                            r: b_bot[0],
-                            g: b_bot[1],
-                            b: b_bot[2],
-                            a: b_bot[3] * opacity,
-                        },
-                    },
-                ];
-                if let Ok(sc) = rt.CreateGradientStopCollection(
-                    &drop_border_stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                ) {
-                    let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: vy },
-                        endPoint: D2D_POINT_2F { x: 0.0, y: vy + vh },
-                    };
-                    if let Ok(bb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                        rt.DrawRoundedRectangle(&drop_rr, &bb, 1.05, None);
-                    }
-                }
+                );
 
                 rt.PushAxisAlignedClip(
                     &D2D_RECT_F {

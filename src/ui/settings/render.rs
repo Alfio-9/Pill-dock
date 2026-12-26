@@ -1,6 +1,8 @@
 use super::items::*;
 use super::layout::*;
 use super::*;
+use crate::core::win_utils::primary_monitor_rect;
+use crate::ui::chrome::{draw_surface, SurfaceSpec};
 use windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush;
 
 struct Palette {
@@ -117,7 +119,7 @@ impl SettingsWindow {
         let (ar, ag, ab) = self.config.appearance.effective_accent().rgb();
         let accent_is_light = (0.299 * ar + 0.587 * ag + 0.114 * ab) > 0.62;
 
-        let (c_top, c_mid, c_bot, b_top, b_bot, _, is_horiz) = self
+        let (_, c_mid, _, _, _, _, _) = self
             .config
             .top_island
             .bg_style
@@ -135,33 +137,6 @@ impl SettingsWindow {
                 a: 0.0,
             }));
 
-            // 1. Layered soft drop shadow
-            for (spread, y_off, alpha) in [(10.0, 7.0, 0.12), (5.0, 4.0, 0.20), (1.5, 1.5, 0.28)] {
-                if let Ok(sh) = rt.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: alpha,
-                    },
-                    None,
-                ) {
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: ox - spread,
-                                top: oy - spread + y_off,
-                                right: ox + pw + spread,
-                                bottom: oy + ph + spread + y_off,
-                            },
-                            radiusX: radius + spread * 0.4,
-                            radiusY: radius + spread * 0.4,
-                        },
-                        &sh,
-                    );
-                }
-            }
-
             let panel_rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: ox + 0.5,
@@ -173,54 +148,30 @@ impl SettingsWindow {
                 radiusY: radius,
             };
 
-            // 2. Main background gradient
-            let bg_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: c_top[0],
-                        g: c_top[1],
-                        b: c_top[2],
-                        a: (c_top[3] + 0.05).min(0.98),
+            // 1-2. Unified surface (Classic / Frosted / LiquidGlass)
+            draw_surface(
+                rt,
+                None,
+                &SurfaceSpec {
+                    rect: panel_rr.rect,
+                    radius,
+                    screen_rect: RECT {
+                        left: self.pos_x + ox.round() as i32,
+                        top: self.pos_y + oy.round() as i32,
+                        right: self.pos_x + (ox + pw).round() as i32,
+                        bottom: self.pos_y + (oy + ph).round() as i32,
                     },
+                    monitor_rect: primary_monitor_rect(),
+                    bg_style: self.config.top_island.bg_style,
+                    bg_style_end: self.config.top_island.bg_style_end,
+                    opacity: 0.96,
+                    accent_rgb: (ar, ag, ab),
+                    cursor_local: None,
+                    flush_top: false,
+                    draw_shadow: true,
                 },
-                D2D1_GRADIENT_STOP {
-                    position: 0.5,
-                    color: D2D1_COLOR_F {
-                        r: c_mid[0],
-                        g: c_mid[1],
-                        b: c_mid[2],
-                        a: (c_mid[3] + 0.05).min(0.98),
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: c_bot[0],
-                        g: c_bot[1],
-                        b: c_bot[2],
-                        a: (c_bot[3] + 0.05).min(0.98),
-                    },
-                },
-            ];
-            if let Ok(sc) =
-                rt.CreateGradientStopCollection(&bg_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            {
-                let gp = if is_horiz {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: ox, y: oy },
-                        endPoint: D2D_POINT_2F { x: ox + pw, y: oy },
-                    }
-                } else {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                        endPoint: D2D_POINT_2F { x: 0.0, y: oy + ph },
-                    }
-                };
-                if let Ok(bg) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                    rt.FillRoundedRectangle(&panel_rr, &bg);
-                }
-            }
+                None,
+            );
 
             let Ok(pal) = Palette::create(rt, ar, ag, ab, bg_is_light, accent_is_light) else {
                 let _ = rt.EndDraw(None, None);
@@ -253,41 +204,6 @@ impl SettingsWindow {
                 1.0,
                 None,
             );
-
-            // 4. Outer specular border
-            let border_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: b_top[0],
-                        g: b_top[1],
-                        b: b_top[2],
-                        a: b_top[3],
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: b_bot[0],
-                        g: b_bot[1],
-                        b: b_bot[2],
-                        a: b_bot[3],
-                    },
-                },
-            ];
-            if let Ok(sc) = rt.CreateGradientStopCollection(
-                &border_stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            ) {
-                let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                    endPoint: D2D_POINT_2F { x: 0.0, y: oy + ph },
-                };
-                if let Ok(bb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                    rt.DrawRoundedRectangle(&panel_rr, &bb, 1.15, None);
-                }
-            }
 
             // 5. Sidebar brand + navigation items
             self.draw_sidebar(&pal, ox, oy);

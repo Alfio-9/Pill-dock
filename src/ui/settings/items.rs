@@ -28,6 +28,7 @@ pub(super) enum ToggleId {
     StartShowPinned,
     StartShowAllApps,
     StartShowFooter,
+    StartHideSystemUtils,
     RadialEnabled,
     MusicShowPill,
     ShowOsd,
@@ -43,8 +44,10 @@ pub(super) enum ToggleId {
     StickyNoteLocked,
     WallpaperAccentEnabled,
     WallpaperAccentAutoRefresh,
+    LiquidCursorSpecular,
     AltTabLivePreviews,
     AltTabShowCloseBtn,
+    QuickLookEnabled,
     HideNativeTaskbar,
     HideOnFullscreen,
     Autostart,
@@ -53,6 +56,7 @@ pub(super) enum ToggleId {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum SegId {
     ThemePreset,
+    SurfaceMode,
     DockIndicator,
     DockAutoHide,
     DockClickAction,
@@ -84,6 +88,7 @@ pub(super) enum BgTarget {
 pub(super) enum ActionId {
     RefreshWallpaperAccent,
     TestNotification,
+    RestoreHiddenStartApps,
     ResetRadial,
     ResetAllDefaults,
     OpenConfigJson,
@@ -164,6 +169,41 @@ impl SettingsWindow {
                     hint: "Applica in un click sfondo, colore d'accento e opacità coordinati su Dock, Pillola e Start.",
                     enabled: true,
                 }],
+            },
+            CardDef {
+                title: "Superficie",
+                rows: {
+                    let sm = self.config.appearance.surface_mode;
+                    let is_lg = sm == SurfaceMode::LiquidGlass;
+                    vec![
+                        RowDef::Segmented {
+                            id: SegId::SurfaceMode,
+                            title: None,
+                            options: vec![
+                                ("Classic", sm == SurfaceMode::Classic),
+                                ("Satinato", sm == SurfaceMode::Frosted),
+                                ("Liquid Glass", is_lg),
+                            ],
+                            hint: match sm {
+                                SurfaceMode::Classic => "Materiale standard ad alta opacità.",
+                                SurfaceMode::Frosted => "Vetro satinato opaco con bordo sottile.",
+                                SurfaceMode::LiquidGlass => "Vetro rifratto con bordo speculare e profondità.",
+                            },
+                            enabled: true,
+                        },
+                        RowDef::Slider {
+                            id: SliderId::LiquidRefraction,
+                            enabled: is_lg,
+                        },
+                        RowDef::Toggle {
+                            id: ToggleId::LiquidCursorSpecular,
+                            title: "Riflesso al cursore",
+                            desc: "",
+                            value: self.config.appearance.liquid_cursor_specular,
+                            enabled: is_lg,
+                        },
+                    ]
+                },
             },
             CardDef {
                 title: "Colore d'accento",
@@ -722,6 +762,26 @@ impl SettingsWindow {
                     },
                 ],
             },
+            CardDef {
+                title: "Catalogo e filtri app",
+                rows: vec![
+                    RowDef::Toggle {
+                        id: ToggleId::StartHideSystemUtils,
+                        title: "Nascondi utility di sistema e updater",
+                        desc: "Esclude voci di rumore come disinstallatori, updater, recovery e strumenti amministrativi.",
+                        value: self.config.start_menu.hide_system_utilities,
+                        enabled: custom,
+                    },
+                    RowDef::ActionButtons {
+                        buttons: vec![(
+                            ActionId::RestoreHiddenStartApps,
+                            "Ripristina app nascoste",
+                            false,
+                            custom && !self.config.start_menu.hidden_apps.is_empty(),
+                        )],
+                    },
+                ],
+            },
         ]
     }
 
@@ -906,6 +966,16 @@ impl SettingsWindow {
         let tp = self.config.top_island.timer_presets;
 
         vec![
+            CardDef {
+                title: "QuickLook (Anteprima rapida)",
+                rows: vec![RowDef::Toggle {
+                    id: ToggleId::QuickLookEnabled,
+                    title: "Anteprima file con Spazio",
+                    desc: "Premi Spazio su un file in Esplora File o sul Desktop per aprirne l'anteprima in vetro (frecce per cambiare file, Invio per aprire).",
+                    value: self.config.quicklook.enabled,
+                    enabled: true,
+                }],
+            },
             CardDef {
                 title: "Menu Radiale",
                 rows: vec![
@@ -1184,6 +1254,10 @@ impl SettingsWindow {
             ToggleId::StartShowFooter => {
                 self.config.start_menu.show_footer = !self.config.start_menu.show_footer;
             }
+            ToggleId::StartHideSystemUtils => {
+                self.config.start_menu.hide_system_utilities =
+                    !self.config.start_menu.hide_system_utilities;
+            }
             ToggleId::RadialEnabled => {
                 self.config.radial_menu.enabled = !self.config.radial_menu.enabled;
                 self.config.appearance.radial_menu_enabled = self.config.radial_menu.enabled;
@@ -1237,11 +1311,18 @@ impl SettingsWindow {
                 self.config.appearance.wallpaper_accent_auto_refresh =
                     !self.config.appearance.wallpaper_accent_auto_refresh;
             }
+            ToggleId::LiquidCursorSpecular => {
+                self.config.appearance.liquid_cursor_specular =
+                    !self.config.appearance.liquid_cursor_specular;
+            }
             ToggleId::AltTabLivePreviews => {
                 self.config.alt_tab.live_previews = !self.config.alt_tab.live_previews;
             }
             ToggleId::AltTabShowCloseBtn => {
                 self.config.alt_tab.show_close_btn = !self.config.alt_tab.show_close_btn;
+            }
+            ToggleId::QuickLookEnabled => {
+                self.config.quicklook.enabled = !self.config.quicklook.enabled;
             }
             ToggleId::HideNativeTaskbar => {
                 self.config.behavior.hide_native_taskbar =
@@ -1266,6 +1347,13 @@ impl SettingsWindow {
                 if let Some(&preset) = ThemePreset::ALL.get(idx) {
                     preset.apply(&mut self.config);
                 }
+            }
+            SegId::SurfaceMode => {
+                self.config.appearance.surface_mode = match idx {
+                    1 => SurfaceMode::Frosted,
+                    2 => SurfaceMode::LiquidGlass,
+                    _ => SurfaceMode::Classic,
+                };
             }
             SegId::DockIndicator => {
                 self.config.appearance.indicator_style = match idx {
@@ -1499,6 +1587,12 @@ impl SettingsWindow {
                         LPARAM(0),
                     );
                 }
+            }
+            ActionId::RestoreHiddenStartApps => {
+                self.confirm_reset = false;
+                self.config.start_menu.hidden_apps.clear();
+                self.notify_owner(true);
+                self.render();
             }
             ActionId::ResetRadial => {
                 self.confirm_reset = false;

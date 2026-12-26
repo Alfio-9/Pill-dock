@@ -10,6 +10,7 @@ use crate::system::media::MediaState;
 use crate::system::sys_monitor::WeatherData;
 use crate::system::tray_apps::{list_running_tray_apps, terminate_process_by_pid, BgTrayApp};
 use crate::system::windows_tracker::{is_game_active, launch_app};
+use crate::ui::chrome::{draw_surface, SurfaceSpec};
 use crate::ui::popups::control_center::{
     read_battery_status, TOP_CMD_MEDIA_NEXT, TOP_CMD_MEDIA_PLAY_PAUSE, TOP_CMD_MEDIA_PREV,
     TOP_CMD_OPEN_SETTINGS, TOP_CMD_TOGGLE_CALENDAR, TOP_CMD_TOGGLE_CC, TOP_CMD_TOGGLE_NOTE,
@@ -26,14 +27,13 @@ use windows::core::w;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE,
-    D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_ELLIPSE, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -107,6 +107,7 @@ pub struct PixelPerchNotch {
     visible: bool,
     tracking_mouse: bool,
     hovered: Option<PerchHit>,
+    cursor_local: Option<(f32, f32)>,
     popup_open: bool,
 
     // Shared data snapshots
@@ -211,6 +212,7 @@ impl PixelPerchNotch {
             visible: false,
             tracking_mouse: false,
             hovered: None,
+            cursor_local: None,
             popup_open: false,
             media: None,
             lyric_wide: Vec::new(),
@@ -831,8 +833,10 @@ impl PixelPerchNotch {
             self.target_expanded = true;
             self.ensure_anim_timer();
         }
+        let ox = SHADOW_PAD as f32;
+        self.cursor_local = Some((ox + (x as f32 - ox) / self.scale, (y as f32) / self.scale));
         let hit = self.hit_test(x, y);
-        if hit != self.hovered {
+        if hit != self.hovered || crate::ui::chrome::global_surface_cfg().cursor_specular {
             self.hovered = hit;
             self.render();
         }
@@ -841,6 +845,7 @@ impl PixelPerchNotch {
     fn on_mouse_leave(&mut self) {
         self.tracking_mouse = false;
         self.hovered = None;
+        self.cursor_local = None;
         self.last_hover_at = Some(Instant::now());
         if self.visible {
             self.render();
@@ -1014,92 +1019,35 @@ impl PixelPerchNotch {
                 a: 0.0,
             }));
 
-            // 1. Soft drop shadow beneath the notch
-            for (spread, y_off, alpha) in [(7.0, 4.0, 0.14), (3.5, 2.0, 0.22)] {
-                if let Ok(sh) = rt.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: alpha,
+            // 1-2. Unified Surface Material (Classic / Frosted / LiquidGlass, flush top-attached notch)
+            draw_surface(
+                rt,
+                Some(&self.d2d_factory),
+                &SurfaceSpec {
+                    rect: D2D_RECT_F {
+                        left: ox,
+                        top: oy,
+                        right: ox + pw,
+                        bottom: oy + ph,
                     },
-                    None,
-                ) {
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: ox - spread,
-                                top: oy - rad,
-                                right: ox + pw + spread,
-                                bottom: oy + ph + y_off + spread * 0.4,
-                            },
-                            radiusX: rad + spread * 0.4,
-                            radiusY: rad + spread * 0.4,
-                        },
-                        &sh,
-                    );
-                }
-            }
-
-            // 2. Flush top-attached Notch body (flat at top y=0, deeply rounded bottom corners)
-            let notch_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: ox,
-                    top: oy - rad,
-                    right: ox + pw,
-                    bottom: oy + ph,
-                },
-                radiusX: rad,
-                radiusY: rad,
-            };
-            let (c0, c1, c2, border_c, _sheen_c, is_liquid, is_horiz) =
-                self.bg_style.resolved_gradient(self.bg_style_end, self.bg_opacity);
-            let stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F { r: c0[0], g: c0[1], b: c0[2], a: c0[3] },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.5,
-                    color: D2D1_COLOR_F { r: c1[0], g: c1[1], b: c1[2], a: c1[3] },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F { r: c2[0], g: c2[1], b: c2[2], a: c2[3] },
-                },
-            ];
-            if let Ok(sc) =
-                rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            {
-                let (sp, ep) = if is_horiz {
-                    (D2D_POINT_2F { x: ox, y: oy }, D2D_POINT_2F { x: ox + pw, y: oy + ph })
-                } else {
-                    (D2D_POINT_2F { x: ox, y: oy }, D2D_POINT_2F { x: ox, y: oy + ph })
-                };
-                if let Ok(br) = rt.CreateLinearGradientBrush(
-                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: sp,
-                        endPoint: ep,
+                    radius: rad,
+                    screen_rect: RECT {
+                        left: self.pos_x + ox.round() as i32,
+                        top: self.pos_y,
+                        right: self.pos_x + (ox + pw * sc).round() as i32,
+                        bottom: self.pos_y + (ph * sc).round() as i32,
                     },
-                    None,
-                    &sc,
-                ) {
-                    rt.FillRoundedRectangle(&notch_rr, &br);
-                }
-            }
-
-            // Subtle specular rim on bottom/sides
-            if let Ok(rim) = rt.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: border_c[0],
-                    g: border_c[1],
-                    b: border_c[2],
-                    a: if is_liquid { 0.34 } else { 0.22 },
+                    monitor_rect: self.monitor_rect,
+                    bg_style: self.bg_style,
+                    bg_style_end: self.bg_style_end,
+                    opacity: self.bg_opacity,
+                    accent_rgb: self.accent.rgb(),
+                    cursor_local: self.cursor_local,
+                    flush_top: true,
+                    draw_shadow: true,
                 },
                 None,
-            ) {
-                rt.DrawRoundedRectangle(&notch_rr, &rim, 1.0, None);
-            }
+            );
 
             let (ar, ag, ab) = self.accent.rgb();
             let accent_b = rt.CreateSolidColorBrush(

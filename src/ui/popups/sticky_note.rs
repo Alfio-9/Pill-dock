@@ -1,16 +1,15 @@
 use crate::core::config::{AccentColor, BackgroundStyle, StickyNoteConfig};
 use crate::core::layered::{trim_working_set, LayeredSurface};
+use crate::core::win_utils::primary_monitor_rect;
 use crate::system::windows_tracker::is_game_active;
+use crate::ui::chrome::{draw_surface, SurfaceSpec};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
-};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1DCRenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    ID2D1DCRenderTarget, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -526,9 +525,6 @@ impl StickyNoteWindow {
         let radius = 18.0;
 
         let (ar, ag, ab) = self.accent.rgb();
-        let (c_top, c_mid, c_bot, b_top, b_bot, _, is_horiz) = self
-            .bg_style
-            .resolved_gradient(self.bg_style_end, self.config.opacity);
 
         unsafe {
             let rt = &self.rt;
@@ -539,33 +535,6 @@ impl StickyNoteWindow {
                 b: 0.0,
                 a: 0.0,
             }));
-
-            // 1. Soft shadow
-            for (spread, y_off, alpha) in [(5.0, 4.0, 0.14), (2.0, 2.0, 0.22)] {
-                if let Ok(sh) = rt.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: alpha,
-                    },
-                    None,
-                ) {
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: ox - spread,
-                                top: oy - spread + y_off,
-                                right: ox + pw + spread,
-                                bottom: oy + ph + spread + y_off,
-                            },
-                            radiusX: radius + spread * 0.4,
-                            radiusY: radius + spread * 0.4,
-                        },
-                        &sh,
-                    );
-                }
-            }
 
             let panel_rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
@@ -578,56 +547,32 @@ impl StickyNoteWindow {
                 radiusY: radius,
             };
 
-            // 2. Themed glass background
-            let bg_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: c_top[0],
-                        g: c_top[1],
-                        b: c_top[2],
-                        a: c_top[3],
+            // 1-3. Unified surface (Classic / Frosted / LiquidGlass)
+            draw_surface(
+                rt,
+                None,
+                &SurfaceSpec {
+                    rect: panel_rr.rect,
+                    radius,
+                    screen_rect: RECT {
+                        left: self.config.x,
+                        top: self.config.y,
+                        right: self.config.x + w,
+                        bottom: self.config.y + h,
                     },
+                    monitor_rect: primary_monitor_rect(),
+                    bg_style: self.bg_style,
+                    bg_style_end: self.bg_style_end,
+                    opacity: self.config.opacity,
+                    accent_rgb: (ar, ag, ab),
+                    cursor_local: None,
+                    flush_top: false,
+                    draw_shadow: true,
                 },
-                D2D1_GRADIENT_STOP {
-                    position: 0.5,
-                    color: D2D1_COLOR_F {
-                        r: c_mid[0],
-                        g: c_mid[1],
-                        b: c_mid[2],
-                        a: c_mid[3],
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: c_bot[0],
-                        g: c_bot[1],
-                        b: c_bot[2],
-                        a: c_bot[3],
-                    },
-                },
-            ];
-            if let Ok(sc) =
-                rt.CreateGradientStopCollection(&bg_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            {
-                let gp = if is_horiz {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: ox, y: oy },
-                        endPoint: D2D_POINT_2F { x: ox + pw, y: oy },
-                    }
-                } else {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                        endPoint: D2D_POINT_2F { x: 0.0, y: oy + ph },
-                    }
-                };
-                if let Ok(bg) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                    rt.FillRoundedRectangle(&panel_rr, &bg);
-                }
-            }
+                None,
+            );
 
-            // 3. Border (highlights subtly with accent while typing!)
+            // Subtle accent focus ring while typing
             if self.focused {
                 if let Ok(ab) = rt.CreateSolidColorBrush(
                     &D2D1_COLOR_F {
@@ -639,47 +584,6 @@ impl StickyNoteWindow {
                     None,
                 ) {
                     rt.DrawRoundedRectangle(&panel_rr, &ab, 1.35, None);
-                }
-            } else {
-                let b_stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: D2D1_COLOR_F {
-                            r: b_top[0],
-                            g: b_top[1],
-                            b: b_top[2],
-                            a: b_top[3],
-                        },
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: D2D1_COLOR_F {
-                            r: b_bot[0],
-                            g: b_bot[1],
-                            b: b_bot[2],
-                            a: b_bot[3],
-                        },
-                    },
-                ];
-                if let Ok(sc) = rt.CreateGradientStopCollection(
-                    &b_stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                ) {
-                    let gp = if is_horiz {
-                        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                            startPoint: D2D_POINT_2F { x: ox, y: oy },
-                            endPoint: D2D_POINT_2F { x: ox + pw, y: oy },
-                        }
-                    } else {
-                        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                            startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                            endPoint: D2D_POINT_2F { x: 0.0, y: oy + ph },
-                        }
-                    };
-                    if let Ok(bb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                        rt.DrawRoundedRectangle(&panel_rr, &bb, 1.05, None);
-                    }
                 }
             }
 

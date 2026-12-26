@@ -16,6 +16,18 @@ pub(super) unsafe extern "system" fn win_event_proc(
         return;
     };
     let app = &mut *GLOBAL_DOCK_PTR;
+
+    // Auto-close QuickLook if user switches foreground away from Explorer/Desktop
+    if event == EVENT_SYSTEM_FOREGROUND && QUICKLOOK_OPEN.load(std::sync::atomic::Ordering::Acquire)
+    {
+        let ql_hwnd = app.quicklook.as_ref().map(|q| q.hwnd);
+        if Some(hwnd) != ql_hwnd && !is_explorer_or_desktop_hwnd(hwnd) {
+            if let Some(ql) = &mut app.quicklook {
+                ql.hide();
+            }
+        }
+    }
+
     let border_on = app.config.appearance.active_window_border;
     let dimmer_on = app.config.appearance.focus_dimmer_enabled;
     if !border_on && !dimmer_on {
@@ -312,6 +324,35 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                 }
                 TIMER_ANIM => {
                     app.tick_animation();
+                }
+                TIMER_QUICKLOOK_REFRESH => {
+                    let _ = KillTimer(hwnd, TIMER_QUICKLOOK_REFRESH);
+                    let fg = GetForegroundWindow();
+                    if is_explorer_or_desktop_hwnd(fg) {
+                        if let Some(path) = query_selected_file() {
+                            app.monitor_rect = primary_monitor_rect();
+                            let bg_style = app.config.top_island.bg_style;
+                            let bg_style_end = app.config.top_island.bg_style_end;
+                            let bg_opacity = app.config.top_island.bg_opacity.max(0.86);
+                            let accent = app.config.appearance.effective_accent();
+                            if let Some(ql) = &mut app.quicklook {
+                                if ql.is_visible() {
+                                    ql.show_file(
+                                        path,
+                                        app.monitor_rect,
+                                        bg_style,
+                                        bg_style_end,
+                                        bg_opacity,
+                                        accent,
+                                    );
+                                }
+                            }
+                        }
+                    } else if let Some(ql) = &mut app.quicklook {
+                        if ql.is_visible() && fg != ql.hwnd {
+                            ql.hide();
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -765,6 +806,22 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                 new_cfg.music_card.detached =
                     new_cfg.music_card.position == MusicPosition::Floating;
                 app.config = new_cfg;
+                crate::ui::chrome::set_global_surface_cfg(app.config.appearance.surface_cfg());
+                if let Some(ql) = &mut app.quicklook {
+                    if !app.config.quicklook.enabled {
+                        ql.hide();
+                    } else {
+                        ql.update_theme(
+                            app.config.top_island.bg_style,
+                            app.config.top_island.bg_style_end,
+                            app.config.top_island.bg_opacity.max(0.86),
+                            app.config.appearance.effective_accent(),
+                        );
+                    }
+                }
+                if let Some(sm) = &mut app.start_menu {
+                    sm.sync_from_config(&app.config.start_menu, &app.config.pinned);
+                }
                 app.sync_hook_flags();
                 app.wallpaper_watcher.poll(
                     app.config.appearance.wallpaper_accent_enabled,
@@ -852,6 +909,49 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                 && is_game_active(&ignore, app.monitor_rect))
             {
                 app.toggle_start_menu();
+            }
+            LRESULT(0)
+        }
+        WM_START_CATALOG_READY => {
+            if let Some(sm) = &mut app.start_menu {
+                sm.on_catalog_ready();
+            }
+            if let Some(ln) = &mut app.launcher {
+                ln.on_catalog_ready();
+            }
+            LRESULT(0)
+        }
+        WM_START_MENU_ACTION => {
+            let action = app
+                .start_menu
+                .as_mut()
+                .and_then(|sm| sm.take_pending_action());
+            if let Some(act) = action {
+                match act {
+                    StartMenuAction::TogglePin { name, target } => {
+                        app.config.toggle_pin(&name, &target);
+                        app.refresh_items();
+                        app.render();
+                    }
+                    StartMenuAction::HideApp { id } => {
+                        let norm = normalize_app_id(&id);
+                        if !app
+                            .config
+                            .start_menu
+                            .hidden_apps
+                            .iter()
+                            .any(|h| normalize_app_id(h) == norm)
+                        {
+                            app.config.start_menu.hidden_apps.push(norm);
+                            let _ = app.config.save();
+                        }
+                    }
+                }
+                if let Some(st) = &mut app.settings {
+                    st.config.pinned = app.config.pinned.clone();
+                    st.config.start_menu.hidden_apps = app.config.start_menu.hidden_apps.clone();
+                    st.render_now();
+                }
             }
             LRESULT(0)
         }
@@ -966,6 +1066,7 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
             LRESULT(0)
         }
         WM_SETTINGS_REFRESH_WALLPAPER => {
+            crate::ui::chrome::invalidate_wallpaper_backdrop();
             app.wallpaper_watcher
                 .force_refresh(app.config.appearance.wallpaper_accent_boost);
             app.render();
@@ -1042,6 +1143,63 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                     4 => at.move_selection(0, 1),
                     _ => {}
                 }
+            }
+            LRESULT(0)
+        }
+        WM_QUICKLOOK_TOGGLE => {
+            if !app.config.quicklook.enabled {
+                return LRESULT(0);
+            }
+            let already_open = app
+                .quicklook
+                .as_ref()
+                .map(|q| q.is_visible())
+                .unwrap_or(false);
+            if already_open {
+                if let Some(ql) = &mut app.quicklook {
+                    ql.hide();
+                }
+            } else if let Some(path) = query_selected_file() {
+                app.monitor_rect = primary_monitor_rect();
+                let bg_style = app.config.top_island.bg_style;
+                let bg_style_end = app.config.top_island.bg_style_end;
+                let bg_opacity = app.config.top_island.bg_opacity.max(0.86);
+                let accent = app.config.appearance.effective_accent();
+                if let Some(ql) = &mut app.quicklook {
+                    ql.show_file(
+                        path,
+                        app.monitor_rect,
+                        bg_style,
+                        bg_style_end,
+                        bg_opacity,
+                        accent,
+                    );
+                }
+            }
+            LRESULT(0)
+        }
+        WM_QUICKLOOK_CLOSE => {
+            let _ = KillTimer(hwnd, TIMER_QUICKLOOK_REFRESH);
+            if let Some(ql) = &mut app.quicklook {
+                ql.hide();
+            }
+            LRESULT(0)
+        }
+        WM_QUICKLOOK_REFRESH => {
+            if app.quicklook.as_ref().map(|q| q.is_visible()).unwrap_or(false) {
+                SetTimer(hwnd, TIMER_QUICKLOOK_REFRESH, 35, None);
+            }
+            LRESULT(0)
+        }
+        WM_QUICKLOOK_OPEN_DEFAULT => {
+            if let Some(ql) = &mut app.quicklook {
+                ql.open_current_with_default();
+            }
+            LRESULT(0)
+        }
+        WM_QUICKLOOK_LOADED => {
+            if let Some(ql) = &mut app.quicklook {
+                ql.on_worker_loaded();
             }
             LRESULT(0)
         }

@@ -848,6 +848,15 @@ impl SettingsWindow {
                 ),
                 ((self.config.top_island.perch_scale - 0.85) / 0.45).clamp(0.0, 1.0),
             ),
+            SliderId::LiquidRefraction => (
+                "Riflesso vetro",
+                "Intensità di rifrazione e bordo speculare.",
+                format!(
+                    "{}%",
+                    (self.config.appearance.liquid_refraction * 100.0).round() as i32
+                ),
+                self.config.appearance.liquid_refraction.clamp(0.0, 1.0),
+            ),
             SliderId::WallpaperBoost => (
                 "Vivacità colore estratto",
                 "Aumenta o attenua la saturazione della tinta ricavata dallo sfondo.",
@@ -935,6 +944,9 @@ impl SettingsWindow {
             }
             SliderId::PerchScale => {
                 self.config.top_island.perch_scale = (0.85 + t * 0.45).clamp(0.85, 1.30)
+            }
+            SliderId::LiquidRefraction => {
+                self.config.appearance.liquid_refraction = t.clamp(0.0, 1.0)
             }
             SliderId::WallpaperBoost => {
                 self.config.appearance.wallpaper_accent_boost = 0.80 + (t * 20.0).round() * 0.05

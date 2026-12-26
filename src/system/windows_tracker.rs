@@ -526,11 +526,27 @@ pub fn activate_or_toggle_item(item: &DockItem) {
 }
 
 pub fn launch_app(exe_path: &str, args: &str) {
-    if exe_path.is_empty() {
+    let trimmed = exe_path.trim();
+    if trimmed.is_empty() {
         return;
     }
     let verb = to_wide("open");
-    let file = to_wide(exe_path);
+    if trimmed.len() >= 17 && trimmed[..17].eq_ignore_ascii_case("shell:AppsFolder\\") {
+        let explorer = to_wide("explorer.exe");
+        let target = to_wide(trimmed);
+        unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(explorer.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+        return;
+    }
+    let file = to_wide(trimmed);
     let params = to_wide(args);
     unsafe {
         ShellExecuteW(

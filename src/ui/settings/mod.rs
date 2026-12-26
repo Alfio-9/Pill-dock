@@ -7,7 +7,7 @@ use crate::core::config::{
     AccentColor, AltTabConfig, AltTabStyle, AppearanceConfig, AutoHideMode, BackgroundStyle,
     BehaviorConfig, ClockFormat, DockClickAction, DockConfig, IndicatorStyle, MusicCardConfig,
     MusicCardCorner, MusicPosition, NotchStyle, PerchHeaderLayout, RadialMenuConfig,
-    StartMenuConfig, StickyNoteConfig, ThemePreset, TopIslandConfig, TopIslandMode,
+    StartMenuConfig, StickyNoteConfig, SurfaceMode, ThemePreset, TopIslandConfig, TopIslandMode,
     TopIslandPosition, TrayExpandStyle, TrayPosition,
 };
 use crate::core::layered::{trim_working_set, LayeredSurface};
@@ -17,13 +17,10 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
-};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1DCRenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT,
+    D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -149,6 +146,7 @@ enum SliderId {
     StartOpacity,
     NotifDuration,
     PerchScale,
+    LiquidRefraction,
     WallpaperBoost,
     AltTabCardWidth,
     AltTabOpacity,

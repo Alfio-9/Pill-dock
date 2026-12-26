@@ -3,9 +3,15 @@ mod render;
 mod wndproc;
 use wndproc::{dock_wnd_proc, win_event_proc};
 
+use crate::system::explorer_selection::{is_explorer_or_desktop_hwnd, query_selected_file};
 use crate::ui::popups::alt_tab::{
     AltTabWindow, WM_ALT_TAB_CANCEL, WM_ALT_TAB_COMMIT, WM_ALT_TAB_DIR, WM_ALT_TAB_STEP,
 };
+use crate::ui::popups::quicklook::{
+    QuickLookWindow, QUICKLOOK_OPEN, WM_QUICKLOOK_CLOSE, WM_QUICKLOOK_LOADED,
+    WM_QUICKLOOK_OPEN_DEFAULT, WM_QUICKLOOK_REFRESH, WM_QUICKLOOK_TOGGLE,
+};
+use crate::system::apps_catalog::{normalize_app_id, SharedAppsCatalog};
 use crate::system::audio_viz::{AudioVisualizer, AudioVizSnapshot};
 use crate::ui::popups::calendar::{CalendarMutation, CalendarWindow};
 use crate::core::config::{
@@ -31,6 +37,7 @@ use crate::ui::popups::control_center::{
 use crate::ui::popups::sticky_note::{StickyNoteWindow, WM_NOTE_CHANGED, WM_TOGGLE_NOTE};
 use crate::ui::popups::timer_popup::TimerPopupWindow;
 use crate::ui::popups::weather_popup::WeatherPopupWindow;
+use crate::ui::chrome::{draw_surface, set_global_surface_cfg, SurfaceSpec};
 use crate::ui::overlays::focus_dimmer::FocusDimmer;
 use crate::core::icons::IconCache;
 use crate::ui::popups::launcher::LauncherWindow;
@@ -49,7 +56,10 @@ use crate::ui::popups::radial_menu::{RadialMenuWindow, WM_OPEN_RADIAL, WM_RADIAL
 use crate::ui::settings::{
     SettingsWindow, WM_SETTINGS_CHANGED, WM_SETTINGS_REFRESH_WALLPAPER, WM_SETTINGS_TEST_NOTIF,
 };
-use crate::ui::popups::start_menu::{open_native_windows_start, StartMenuWindow, WM_TOGGLE_START};
+use crate::ui::popups::start_menu::{
+    open_native_windows_start, StartMenuAction, StartMenuWindow, WM_START_CATALOG_READY,
+    WM_START_MENU_ACTION, WM_TOGGLE_START,
+};
 use crate::system::taskbar::TaskbarGuard;
 use crate::ui::overlays::tooltip::TooltipWindow;
 use crate::ui::popups::pixel_perch::PixelPerchNotch;
@@ -122,6 +132,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const TIMER_POLL: usize = 1;
 const TIMER_ANIM: usize = 2;
+const TIMER_QUICKLOOK_REFRESH: usize = 3;
 
 static mut GLOBAL_DOCK_PTR: *mut DockApp = std::ptr::null_mut();
 static DOCK_BUSY: AtomicBool = AtomicBool::new(false);
@@ -196,6 +207,7 @@ pub struct DockApp {
     window_border: Option<WindowBorder>,
     focus_dimmer: Option<FocusDimmer>,
     alt_tab: Option<Box<AltTabWindow>>,
+    quicklook: Option<Box<QuickLookWindow>>,
     touchpad: TouchpadGestureTracker,
     wallpaper_watcher: WallpaperAccentWatcher,
     notif_watcher: WinNotificationWatcher,
@@ -339,6 +351,7 @@ impl DockApp {
             window_border: None,
             focus_dimmer: None,
             alt_tab: None,
+            quicklook: None,
             touchpad: TouchpadGestureTracker::new(),
             wallpaper_watcher: WallpaperAccentWatcher::new(),
             notif_watcher: WinNotificationWatcher::new(),
@@ -492,7 +505,15 @@ impl DockApp {
                 app.config.sticky_note.clone(),
             )
             .ok();
-            app.start_menu = StartMenuWindow::new(hinstance, shared_rt.clone(), &dwrite).ok();
+            let apps_catalog = SharedAppsCatalog::start(hwnd, WM_START_CATALOG_READY);
+            app.start_menu = StartMenuWindow::new(
+                hinstance,
+                hwnd,
+                shared_rt.clone(),
+                &dwrite,
+                apps_catalog.clone(),
+            )
+            .ok();
             app.radial_menu = RadialMenuWindow::new(
                 hinstance,
                 hwnd,
@@ -504,11 +525,20 @@ impl DockApp {
             app.window_border = WindowBorder::new(hinstance, shared_rt.clone()).ok();
             app.focus_dimmer = FocusDimmer::new(hinstance).ok();
             app.alt_tab = AltTabWindow::new(hinstance, app.d2d_factory.clone(), &dwrite).ok();
+            app.quicklook = QuickLookWindow::new(
+                hinstance,
+                hwnd,
+                app.d2d_factory.clone(),
+                shared_rt.clone(),
+                &dwrite,
+            )
+            .ok();
             app.launcher = LauncherWindow::new(
                 hinstance,
                 app.d2d_factory.clone(),
                 shared_rt,
                 dwrite,
+                apps_catalog,
             )
             .ok();
 
@@ -538,6 +568,7 @@ impl DockApp {
             GLOBAL_DOCK_PTR = &mut *app as *mut DockApp;
             set_dock_hwnd(hwnd);
             app.sync_hook_flags();
+            set_global_surface_cfg(app.config.appearance.surface_cfg());
             let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
             let h1 = SetWinEventHook(
                 EVENT_OBJECT_LOCATIONCHANGE,
@@ -667,6 +698,9 @@ impl DockApp {
         }
         if let Some(at) = &self.alt_tab {
             v.push(at.hwnd);
+        }
+        if let Some(ql) = &self.quicklook {
+            v.push(ql.hwnd);
         }
         v
     }
@@ -1298,6 +1332,7 @@ impl DockApp {
             self.config.radial_menu.enabled,
             self.config.start_menu.use_custom_start && self.config.start_menu.intercept_win_key,
             self.config.alt_tab.enabled,
+            self.config.quicklook.enabled,
         );
     }
 
