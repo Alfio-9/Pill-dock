@@ -1,40 +1,10 @@
 #![windows_subsystem = "windows"]
 
-mod alt_tab;
-mod audio_mixer;
-mod audio_viz;
-mod calendar;
-mod config;
-mod control_center;
-mod dock_window;
-mod focus_dimmer;
-mod icons;
-mod launcher;
-mod layered;
-mod media;
-mod music_card;
-mod net_bt;
-mod osd;
-mod preview;
-mod radial_menu;
-mod settings;
-mod start_menu;
-mod sticky_note;
-mod sys_monitor;
-mod taskbar;
-mod timer_popup;
-mod tooltip;
-mod top_island;
-mod touchpad;
-mod tray;
-mod tray_apps;
-mod wallpaper_accent;
-mod weather_popup;
-mod win_notifications;
-mod window_border;
-mod windows_tracker;
+mod core;
+mod system;
+mod ui;
 
-use dock_window::DockApp;
+use ui::dock::DockApp;
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
