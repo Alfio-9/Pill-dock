@@ -1,41 +1,129 @@
+use super::items::*;
+use super::layout::*;
 use super::*;
+use windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush;
+
+struct Palette {
+    text: ID2D1SolidColorBrush,
+    muted: ID2D1SolidColorBrush,
+    disabled_text: ID2D1SolidColorBrush,
+    disabled_muted: ID2D1SolidColorBrush,
+    sidebar_bg: ID2D1SolidColorBrush,
+    divider: ID2D1SolidColorBrush,
+    card_bg: ID2D1SolidColorBrush,
+    card_border: ID2D1SolidColorBrush,
+    control_bg: ID2D1SolidColorBrush,
+    control_hover: ID2D1SolidColorBrush,
+    row_hover: ID2D1SolidColorBrush,
+    accent: ID2D1SolidColorBrush,
+    accent_soft: ID2D1SolidColorBrush,
+    on_accent: ID2D1SolidColorBrush,
+    knob: ID2D1SolidColorBrush,
+    danger: ID2D1SolidColorBrush,
+    danger_soft: ID2D1SolidColorBrush,
+    white: ID2D1SolidColorBrush,
+}
+
+impl Palette {
+    unsafe fn create(
+        rt: &ID2D1DCRenderTarget,
+        ar: f32,
+        ag: f32,
+        ab: f32,
+        bg_is_light: bool,
+        accent_is_light: bool,
+    ) -> windows::core::Result<Self> {
+        let mk = |r, g, b, a| rt.CreateSolidColorBrush(&D2D1_COLOR_F { r, g, b, a }, None);
+        let on_accent = if accent_is_light {
+            mk(0.06, 0.07, 0.10, 0.98)?
+        } else {
+            mk(0.98, 0.99, 1.0, 0.98)?
+        };
+        if bg_is_light {
+            Ok(Self {
+                text: mk(0.08, 0.09, 0.12, 0.96)?,
+                muted: mk(0.28, 0.31, 0.38, 0.92)?,
+                disabled_text: mk(0.08, 0.09, 0.12, 0.40)?,
+                disabled_muted: mk(0.28, 0.31, 0.38, 0.38)?,
+                sidebar_bg: mk(0.0, 0.0, 0.0, 0.055)?,
+                divider: mk(0.0, 0.0, 0.0, 0.09)?,
+                card_bg: mk(1.0, 1.0, 1.0, 0.52)?,
+                card_border: mk(0.0, 0.0, 0.0, 0.09)?,
+                control_bg: mk(0.0, 0.0, 0.0, 0.09)?,
+                control_hover: mk(0.0, 0.0, 0.0, 0.15)?,
+                row_hover: mk(0.0, 0.0, 0.0, 0.04)?,
+                accent: mk(ar, ag, ab, 0.98)?,
+                accent_soft: mk(ar, ag, ab, 0.16)?,
+                on_accent,
+                knob: mk(1.0, 1.0, 1.0, 0.98)?,
+                danger: mk(0.84, 0.22, 0.26, 0.96)?,
+                danger_soft: mk(0.84, 0.22, 0.26, 0.16)?,
+                white: mk(1.0, 1.0, 1.0, 0.98)?,
+            })
+        } else {
+            Ok(Self {
+                text: mk(0.96, 0.97, 1.0, 0.98)?,
+                muted: mk(0.75, 0.79, 0.85, 0.90)?,
+                disabled_text: mk(0.96, 0.97, 1.0, 0.38)?,
+                disabled_muted: mk(0.75, 0.79, 0.85, 0.34)?,
+                sidebar_bg: mk(0.0, 0.0, 0.0, 0.22)?,
+                divider: mk(1.0, 1.0, 1.0, 0.08)?,
+                card_bg: mk(1.0, 1.0, 1.0, 0.05)?,
+                card_border: mk(1.0, 1.0, 1.0, 0.085)?,
+                control_bg: mk(1.0, 1.0, 1.0, 0.11)?,
+                control_hover: mk(1.0, 1.0, 1.0, 0.18)?,
+                row_hover: mk(1.0, 1.0, 1.0, 0.04)?,
+                accent: mk(ar, ag, ab, 0.96)?,
+                accent_soft: mk(ar, ag, ab, 0.20)?,
+                on_accent,
+                knob: mk(0.98, 0.99, 1.0, 0.98)?,
+                danger: mk(0.86, 0.26, 0.30, 0.95)?,
+                danger_soft: mk(0.86, 0.26, 0.30, 0.22)?,
+                white: mk(1.0, 1.0, 1.0, 0.98)?,
+            })
+        }
+    }
+}
 
 impl SettingsWindow {
     pub(super) fn render(&mut self) {
-        let win_w = PANEL_W + SHADOW_PAD * 2;
-        let win_h = PANEL_H + SHADOW_PAD * 2;
+        let win_w = self.panel_w + SHADOW_PAD * 2;
+        let win_h = self.panel_h + SHADOW_PAD * 2;
         if self.surface.is_none() {
             self.surface = LayeredSurface::new(win_w, win_h).ok();
         }
 
-        let sliders: Vec<(SliderId, &'static str, String, f32)> = self
-            .visible_sliders()
-            .into_iter()
-            .map(|id| {
-                let (l, v, f) = self.slider_info(id);
-                (id, l, v, f)
-            })
-            .collect();
-        let max_s = self.max_scroll();
-        let scroll = self.scroll_y.clamp(0.0, max_s);
+        let layout = self.compute_layout();
+        let max_s = (layout.total_height - self.viewport_h()).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, max_s);
+        let scroll = self.scroll_y;
 
-        let Some(surf) = self.surface.as_mut() else {
-            return;
-        };
-        surf.clear_transparent();
-        if surf.bind(&self.rt).is_err() {
-            return;
+        {
+            let Some(surf) = self.surface.as_mut() else {
+                return;
+            };
+            surf.clear_transparent();
+            if surf.bind(&self.rt).is_err() {
+                return;
+            }
         }
 
         let ox = SHADOW_PAD as f32;
         let oy = SHADOW_PAD as f32;
-        let pw = PANEL_W as f32;
-        let ph = PANEL_H as f32;
-        let radius = 22.0;
-        let base_y = oy + CONTENT_TOP_OFF - scroll;
+        let pw = self.panel_w as f32;
+        let ph = self.panel_h as f32;
+        let radius = 20.0;
 
         let (ar, ag, ab) = self.config.appearance.effective_accent().rgb();
         let accent_is_light = (0.299 * ar + 0.587 * ag + 0.114 * ab) > 0.62;
+
+        let (c_top, c_mid, c_bot, b_top, b_bot, _, is_horiz) = self
+            .config
+            .top_island
+            .bg_style
+            .resolved_gradient(self.config.top_island.bg_style_end, 0.95);
+        let mid_luma = 0.299 * c_mid[0] + 0.587 * c_mid[1] + 0.114 * c_mid[2];
+        let bg_is_light = mid_luma > 0.54;
 
         unsafe {
             let rt = &self.rt;
@@ -47,8 +135,8 @@ impl SettingsWindow {
                 a: 0.0,
             }));
 
-            // 1. Soft shadow
-            for (spread, y_off, alpha) in [(8.0, 6.0, 0.14), (4.0, 3.5, 0.22), (1.5, 1.5, 0.30)] {
+            // 1. Layered soft drop shadow
+            for (spread, y_off, alpha) in [(10.0, 7.0, 0.12), (5.0, 4.0, 0.20), (1.5, 1.5, 0.28)] {
                 if let Ok(sh) = rt.CreateSolidColorBrush(
                     &D2D1_COLOR_F {
                         r: 0.0,
@@ -85,12 +173,7 @@ impl SettingsWindow {
                 radiusY: radius,
             };
 
-            // 2. Background gradient synced with Top Island theme
-            let (c_top, c_mid, c_bot, b_top, b_bot, _, is_horiz) = self
-                .config
-                .top_island
-                .bg_style
-                .resolved_gradient(self.config.top_island.bg_style_end, 0.94);
+            // 2. Main background gradient
             let bg_stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
@@ -98,7 +181,7 @@ impl SettingsWindow {
                         r: c_top[0],
                         g: c_top[1],
                         b: c_top[2],
-                        a: (c_top[3] + 0.06).min(0.97),
+                        a: (c_top[3] + 0.05).min(0.98),
                     },
                 },
                 D2D1_GRADIENT_STOP {
@@ -107,7 +190,7 @@ impl SettingsWindow {
                         r: c_mid[0],
                         g: c_mid[1],
                         b: c_mid[2],
-                        a: (c_mid[3] + 0.06).min(0.97),
+                        a: (c_mid[3] + 0.05).min(0.98),
                     },
                 },
                 D2D1_GRADIENT_STOP {
@@ -116,7 +199,7 @@ impl SettingsWindow {
                         r: c_bot[0],
                         g: c_bot[1],
                         b: c_bot[2],
-                        a: (c_bot[3] + 0.06).min(0.98),
+                        a: (c_bot[3] + 0.05).min(0.98),
                     },
                 },
             ];
@@ -139,7 +222,39 @@ impl SettingsWindow {
                 }
             }
 
-            // 3. Top-lit specular border synced with theme
+            let Ok(pal) = Palette::create(rt, ar, ag, ab, bg_is_light, accent_is_light) else {
+                let _ = rt.EndDraw(None, None);
+                return;
+            };
+
+            // 3. Left sidebar surface + vertical divider
+            rt.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: ox + 0.5,
+                    top: oy + 0.5,
+                    right: ox + SIDEBAR_W,
+                    bottom: oy + ph - 0.5,
+                },
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+            rt.FillRoundedRectangle(&panel_rr, &pal.sidebar_bg);
+            rt.PopAxisAlignedClip();
+
+            rt.DrawLine(
+                D2D_POINT_2F {
+                    x: ox + SIDEBAR_W,
+                    y: oy + 1.0,
+                },
+                D2D_POINT_2F {
+                    x: ox + SIDEBAR_W,
+                    y: oy + ph - 1.0,
+                },
+                &pal.divider,
+                1.0,
+                None,
+            );
+
+            // 4. Outer specular border
             let border_stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
@@ -165,1550 +280,1302 @@ impl SettingsWindow {
                 D2D1_GAMMA_2_2,
                 D2D1_EXTEND_MODE_CLAMP,
             ) {
-                let gp = if is_horiz {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: ox, y: oy },
-                        endPoint: D2D_POINT_2F { x: ox + pw, y: oy },
-                    }
-                } else {
-                    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                        endPoint: D2D_POINT_2F { x: 0.0, y: oy + ph },
-                    }
+                let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F { x: 0.0, y: oy },
+                    endPoint: D2D_POINT_2F { x: 0.0, y: oy + ph },
                 };
                 if let Ok(bb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
                     rt.DrawRoundedRectangle(&panel_rr, &bb, 1.15, None);
                 }
             }
 
-            let white_b = rt.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 0.96,
-                    g: 0.97,
-                    b: 1.0,
-                    a: 0.98,
-                },
-                None,
-            );
-            let muted_b = rt.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 0.65,
-                    g: 0.69,
-                    b: 0.76,
-                    a: 0.92,
-                },
-                None,
-            );
-            let card_bg = rt.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 0.055,
-                },
-                None,
-            );
-            let card_border = rt.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 0.08,
-                },
-                None,
-            );
-            let track_b = rt.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 0.14,
-                },
-                None,
-            );
-            let accent_b = rt.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: ar,
-                    g: ag,
-                    b: ab,
-                    a: 0.96,
-                },
-                None,
-            );
-            let dark_b = rt.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 0.06,
-                    g: 0.07,
-                    b: 0.09,
-                    a: 0.98,
-                },
-                None,
-            );
+            // 5. Sidebar brand + navigation items
+            self.draw_sidebar(&pal, ox, oy);
 
-            // 4. Header + close button
-            if let Ok(wb) = &white_b {
-                let title: Vec<u16> = OsStr::new("PillDock").encode_wide().collect();
-                rt.DrawText(
-                    &title,
-                    &self.header_fmt,
-                    &D2D_RECT_F {
-                        left: ox + 22.0,
-                        top: oy + 12.0,
-                        right: ox + pw - 56.0,
-                        bottom: oy + 42.0,
-                    },
-                    wb,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
-            let cr = Self::close_btn_rect();
-            let ccx = (cr.left + cr.right) * 0.5;
-            let ccy = (cr.top + cr.bottom) * 0.5;
-            let cbg = if self.hover_close {
-                D2D1_COLOR_F {
-                    r: 0.85,
-                    g: 0.24,
-                    b: 0.26,
-                    a: 0.92,
-                }
-            } else {
-                D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 0.10,
-                }
-            };
-            if let Ok(cb) = rt.CreateSolidColorBrush(&cbg, None) {
-                rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: ccx, y: ccy },
-                        radiusX: 12.0,
-                        radiusY: 12.0,
-                    },
-                    &cb,
-                );
-            }
-            if let Ok(wb) = &white_b {
-                let d = 4.2;
-                rt.DrawLine(
-                    D2D_POINT_2F { x: ccx - d, y: ccy - d },
-                    D2D_POINT_2F { x: ccx + d, y: ccy + d },
-                    wb,
-                    1.6,
-                    None,
-                );
-                rt.DrawLine(
-                    D2D_POINT_2F { x: ccx + d, y: ccy - d },
-                    D2D_POINT_2F { x: ccx - d, y: ccy + d },
-                    wb,
-                    1.6,
-                    None,
-                );
-            }
+            // 6. Page header + close button
+            self.draw_page_header(&pal, ox, oy, pw);
 
-            // 5. 4 Segmented Pill Tabs (Dock | Pillola | Effetti | Sistema)
-            if let Ok(cb) = &card_bg {
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: ox + 16.0,
-                            top: oy + 54.0,
-                            right: ox + pw - 16.0,
-                            bottom: oy + 94.0,
-                        },
-                        radiusX: 20.0,
-                        radiusY: 20.0,
-                    },
-                    cb,
-                );
-            }
-            for (i, tab, lbl) in [
-                (0, SettingsTab::Dock, "Dock"),
-                (1, SettingsTab::Pillola, "Pillola"),
-                (2, SettingsTab::Start, "Start"),
-                (3, SettingsTab::Radiale, "Radiale"),
-                (4, SettingsTab::Effetti, "Effetti"),
-                (5, SettingsTab::Sistema, "Sistema"),
-            ] {
-                let tr = Self::tab_rect(i);
-                let active = self.tab == tab;
-                if active {
-                    if let Ok(ab) = &accent_b {
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: tr,
-                                radiusX: 16.0,
-                                radiusY: 16.0,
-                            },
-                            ab,
-                        );
-                    }
-                }
-                let text_b = if active {
-                    if accent_is_light { &dark_b } else { &white_b }
-                } else {
-                    &muted_b
-                };
-                if let Ok(tb) = text_b {
-                    let lw: Vec<u16> = OsStr::new(lbl).encode_wide().collect();
-                    rt.DrawText(
-                        &lw,
-                        &self.center_fmt,
-                        &tr,
-                        tb,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                }
-            }
-
-            // 6. Scrollable Content Viewport (clipped cleanly!)
+            // 7. Scrollable content viewport
             let vp_top = oy + CONTENT_TOP_OFF;
-            let vp_bot = oy + CONTENT_BOT_OFF;
+            let vp_bot = oy + self.content_bot_off();
             rt.PushAxisAlignedClip(
                 &D2D_RECT_F {
-                    left: ox + 4.0,
+                    left: ox + SIDEBAR_W + 1.0,
                     top: vp_top,
-                    right: ox + pw - 4.0,
+                    right: ox + pw - 2.0,
                     bottom: vp_bot,
                 },
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
 
-            // Helper: draw grouped card (y relative to base_y)
-            let draw_card = |top_off: f32, bot_off: f32| {
+            for card in &layout.cards {
+                let mut cr = card.rect;
+                cr.top -= scroll;
+                cr.bottom -= scroll;
+                if cr.bottom < vp_top - 20.0 || cr.top > vp_bot + 20.0 {
+                    continue;
+                }
+
                 let rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: ox + 18.0,
-                        top: base_y + top_off,
-                        right: ox + pw - 22.0,
-                        bottom: base_y + bot_off,
-                    },
-                    radiusX: 16.0,
-                    radiusY: 16.0,
+                    rect: cr,
+                    radiusX: 14.0,
+                    radiusY: 14.0,
                 };
-                if let Ok(cb) = &card_bg {
-                    rt.FillRoundedRectangle(&rr, cb);
-                }
-                if let Ok(bd) = &card_border {
-                    rt.DrawRoundedRectangle(&rr, bd, 1.0, None);
-                }
-            };
+                rt.FillRoundedRectangle(&rr, &pal.card_bg);
+                rt.DrawRoundedRectangle(&rr, &pal.card_border, 1.0, None);
 
-            let draw_section = |text: &str, top_off: f32| {
-                if let Ok(mb) = &muted_b {
-                    let w: Vec<u16> = OsStr::new(text).encode_wide().collect();
-                    rt.DrawText(
-                        &w,
-                        &self.section_fmt,
-                        &D2D_RECT_F {
-                            left: ox + 32.0,
-                            top: base_y + top_off,
-                            right: ox + pw - 36.0,
-                            bottom: base_y + top_off + 20.0,
-                        },
-                        mb,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                }
-            };
-
-            let draw_toggle = |tr: D2D_RECT_F, on: bool| {
-                let h = tr.bottom - tr.top;
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: tr,
-                    radiusX: h * 0.5,
-                    radiusY: h * 0.5,
-                };
-                if on {
-                    if let Ok(ab) = &accent_b {
-                        rt.FillRoundedRectangle(&rr, ab);
-                    }
-                } else if let Ok(tb) = &track_b {
-                    rt.FillRoundedRectangle(&rr, tb);
-                }
-                let kx = if on {
-                    tr.right - h * 0.5
-                } else {
-                    tr.left + h * 0.5
-                };
-                let knob_b = if on && accent_is_light {
-                    &dark_b
-                } else {
-                    &white_b
-                };
-                if let Ok(kb) = knob_b {
-                    rt.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F {
-                                x: kx,
-                                y: (tr.top + tr.bottom) * 0.5,
-                            },
-                            radiusX: h * 0.37,
-                            radiusY: h * 0.37,
-                        },
-                        kb,
-                    );
-                }
-            };
-
-            let draw_toggle_row = |show_div: bool, row_y_off: f32, title: &str, desc: &str, on: bool| {
-                let mut tr = Self::toggle_rect_at(row_y_off);
+                let mut tr = card.title_rect;
                 tr.top -= scroll;
                 tr.bottom -= scroll;
-                let row_top = tr.top - 10.0;
-                let has_desc = !desc.is_empty();
-                if show_div {
-                    if let Ok(bd) = &card_border {
-                        rt.DrawLine(
-                            D2D_POINT_2F {
-                                x: ox + 30.0,
-                                y: row_top - 1.0,
-                            },
-                            D2D_POINT_2F {
-                                x: ox + pw - 34.0,
-                                y: row_top - 1.0,
-                            },
-                            bd,
-                            1.0,
-                            None,
-                        );
-                    }
-                }
-                if let Ok(wb) = &white_b {
-                    let tw: Vec<u16> = OsStr::new(title).encode_wide().collect();
-                    let (t_top, t_bot) = if has_desc {
-                        (row_top + 4.0, row_top + 24.0)
-                    } else {
-                        (tr.top - 2.0, tr.bottom + 2.0)
-                    };
-                    rt.DrawText(
-                        &tw,
-                        &self.label_fmt,
-                        &D2D_RECT_F {
-                            left: ox + 32.0,
-                            top: t_top,
-                            right: tr.left - 12.0,
-                            bottom: t_bot,
-                        },
-                        wb,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                }
-                if has_desc {
-                    if let Ok(mb) = &muted_b {
-                        let dw: Vec<u16> = OsStr::new(desc).encode_wide().collect();
-                        rt.DrawText(
-                            &dw,
-                            &self.desc_fmt,
-                            &D2D_RECT_F {
-                                left: ox + 32.0,
-                                top: row_top + 24.0,
-                                right: tr.left - 12.0,
-                                bottom: row_top + 42.0,
-                            },
-                            mb,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
-                    }
-                }
-                draw_toggle(tr, on);
-            };
+                draw_text(rt, card.title, &self.section_fmt, tr, &pal.muted);
 
-            let draw_seg_row = |y_off: f32, items: &[(&str, bool)]| {
-                let n = items.len();
-                for (i, (lbl, active)) in items.iter().enumerate() {
-                    let mut br = Self::seg_btn_rect(y_off, n, i);
-                    br.top -= scroll;
-                    br.bottom -= scroll;
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: br,
-                        radiusX: 16.0,
-                        radiusY: 16.0,
-                    };
-                    if *active {
-                        if let Ok(ab) = &accent_b {
-                            rt.FillRoundedRectangle(&rr, ab);
-                        }
-                    } else if let Ok(tb) = &track_b {
-                        rt.FillRoundedRectangle(&rr, tb);
-                    }
-                    let tb = if *active {
-                        if accent_is_light { &dark_b } else { &white_b }
-                    } else {
-                        &white_b
-                    };
-                    if let Ok(b) = tb {
-                        let lw: Vec<u16> = OsStr::new(lbl).encode_wide().collect();
-                        rt.DrawText(
-                            &lw,
-                            &self.center_fmt,
-                            &br,
-                            b,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
-                    }
-                }
-            };
-
-            let draw_bg_picker = |y_off: f32, current: BackgroundStyle| {
-                for (i, &style) in BackgroundStyle::ALL.iter().enumerate() {
-                    let mut sr = Self::bg_style_rect(y_off, i);
-                    sr.top -= scroll;
-                    sr.bottom -= scroll;
-                    let selected = style == current;
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: sr,
-                        radiusX: 12.0,
-                        radiusY: 12.0,
-                    };
-                    if selected {
-                        if let Ok(tb) = &track_b {
-                            rt.FillRoundedRectangle(&rr, tb);
-                        }
-                        if let Ok(ab) = &accent_b {
-                            rt.DrawRoundedRectangle(&rr, ab, 1.4, None);
-                        }
-                    } else if let Ok(bd) = &card_border {
-                        rt.DrawRoundedRectangle(&rr, bd, 1.0, None);
-                    }
-                    let cx = (sr.left + sr.right) * 0.5;
-                    let cy = sr.top + 22.0;
-                    let (cr, cg, cb_v) = style.swatch_rgb();
-                    if let Ok(sb) = rt.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: cr,
-                            g: cg,
-                            b: cb_v,
-                            a: 0.96,
-                        },
-                        None,
-                    ) {
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: cx - 19.0,
-                                    top: cy - 8.5,
-                                    right: cx + 19.0,
-                                    bottom: cy + 8.5,
-                                },
-                                radiusX: 8.5,
-                                radiusY: 8.5,
-                            },
-                            &sb,
-                        );
-                    }
-                    if let Ok(wb) = &white_b {
-                        rt.DrawRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: cx - 19.0,
-                                    top: cy - 8.5,
-                                    right: cx + 19.0,
-                                    bottom: cy + 8.5,
-                                },
-                                radiusX: 8.5,
-                                radiusY: 8.5,
-                            },
-                            wb,
-                            1.0,
-                            None,
-                        );
-                    }
-                    if let Ok(tb) = if selected { &white_b } else { &muted_b } {
-                        let lw: Vec<u16> = OsStr::new(style.label()).encode_wide().collect();
-                        rt.DrawText(
-                            &lw,
-                            &self.val_fmt,
-                            &D2D_RECT_F {
-                                left: sr.left + 2.0,
-                                top: sr.bottom - 22.0,
-                                right: sr.right - 2.0,
-                                bottom: sr.bottom - 3.0,
-                            },
-                            tb,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
-                    }
-                }
-            };
-
-            match self.tab {
-                SettingsTab::Dock => {
-                    // Card 1: Dimensioni
-                    draw_card(4.0, 322.0);
-                    draw_section("Dimensioni", 12.0);
-
-                    // Card 2: Sfondo (Tinta unita / Sfumato SX -> DX + 2x5 grid)
-                    draw_card(334.0, 546.0);
-                    draw_section("Sfondo", 342.0);
-                    let dock_grad = self.config.appearance.bg_style_end.is_some();
-                    draw_seg_row(
-                        368.0,
-                        &[
-                            ("Tinta unita", !dock_grad),
-                            ("Sinistra (SX)", dock_grad && !self.dock_bg_edit_right),
-                            ("Destra (DX)", dock_grad && self.dock_bg_edit_right),
-                        ],
-                    );
-                    let dock_active_swatch = if dock_grad && self.dock_bg_edit_right {
-                        self.config
-                            .appearance
-                            .bg_style_end
-                            .unwrap_or(self.config.appearance.bg_style)
-                    } else {
-                        self.config.appearance.bg_style
-                    };
-                    draw_bg_picker(412.0, dock_active_swatch);
-
-                    // Card 3: Indicatore
-                    draw_card(558.0, 638.0);
-                    draw_section("Indicatore", 565.0);
-                    let ind = self.config.appearance.indicator_style;
-                    draw_seg_row(
-                        588.0,
-                        &[
-                            ("Puntino", ind == IndicatorStyle::Dot),
-                            ("Barretta", ind == IndicatorStyle::Bar),
-                            ("Bagliore", ind == IndicatorStyle::Glow),
-                        ],
-                    );
-
-                    // Card 4: Visibilità e Click
-                    draw_card(650.0, 864.0);
-                    draw_section("Visibilità", 657.0);
-                    let ah = self.config.behavior.auto_hide_mode;
-                    draw_seg_row(
-                        678.0,
-                        &[
-                            ("Auto-hide", ah == AutoHideMode::AlwaysHide),
-                            ("Smart", ah == AutoHideMode::Smart),
-                            ("Fisso", ah == AutoHideMode::AlwaysVisible),
-                        ],
-                    );
-                    draw_section("Click su app aperta", 790.0);
-                    let ca = self.config.behavior.click_action;
-                    draw_seg_row(
-                        814.0,
-                        &[
-                            ("Minimizza", ca == DockClickAction::Minimize),
-                            ("Nuova finestra", ca == DockClickAction::NewWindow),
-                        ],
-                    );
-
-                    // Card 5: Effetti dock
-                    draw_card(876.0, 1036.0);
-                    draw_toggle_row(
-                        false,
-                        886.0,
-                        "Rimbalzo apertura",
-                        "",
-                        self.config.appearance.bounce_enabled,
-                    );
-                    draw_toggle_row(
-                        true,
-                        934.0,
-                        "Bagliore cursore",
-                        "",
-                        self.config.appearance.cursor_glow_enabled,
-                    );
-                    draw_toggle_row(
-                        true,
-                        982.0,
-                        "Anteprima finestre",
-                        "",
-                        self.config.appearance.hover_preview_enabled,
-                    );
-                }
-                SettingsTab::Pillola => {
-                    // Card 1: Generale & Posizione
-                    draw_card(4.0, 134.0);
-                    draw_toggle_row(
-                        false,
-                        10.0,
-                        "Pillola superiore",
-                        "",
-                        self.config.top_island.enabled,
-                    );
-                    draw_section("Posizione", 62.0);
-                    let pos = self.config.top_island.position;
-                    draw_seg_row(
-                        86.0,
-                        &[
-                            ("Sinistra", pos == TopIslandPosition::Left),
-                            ("Centro", pos == TopIslandPosition::Center),
-                            ("Destra", pos == TopIslandPosition::Right),
-                        ],
-                    );
-
-                    // Card 2: Visibilità
-                    draw_card(146.0, 224.0);
-                    draw_section("Visibilità", 153.0);
-                    let tm = self.config.top_island.mode;
-                    draw_seg_row(
-                        176.0,
-                        &[
-                            ("Compatta", tm == TopIslandMode::CompactClock),
-                            ("Intera", tm == TopIslandMode::AlwaysFull),
-                            ("Auto-hide", tm == TopIslandMode::FullAutoHide),
-                        ],
-                    );
-
-                    // Card 3: Orologio
-                    draw_card(236.0, 364.0);
-                    draw_section("Orologio", 243.0);
-                    let cf = self.config.top_island.clock_format;
-                    draw_seg_row(
-                        266.0,
-                        &[
-                            ("24h + Data", cf == ClockFormat::Full24h),
-                            ("12h + Data", cf == ClockFormat::Full12h),
-                            ("Solo ora", cf == ClockFormat::TimeOnly24h),
-                        ],
-                    );
-                    draw_toggle_row(
-                        false,
-                        312.0,
-                        "Secondi",
-                        "",
-                        self.config.top_island.show_seconds,
-                    );
-
-                    // Card 4: Elementi
-                    draw_card(376.0, 888.0);
-                    draw_toggle_row(
-                        false,
-                        384.0,
-                        "Batteria",
-                        "",
-                        self.config.top_island.show_battery,
-                    );
-                    draw_toggle_row(
-                        true,
-                        432.0,
-                        "Percentuale batteria",
-                        "",
-                        self.config.top_island.show_battery_pct,
-                    );
-                    draw_toggle_row(
-                        true,
-                        480.0,
-                        "Volume",
-                        "",
-                        self.config.top_island.show_volume,
-                    );
-                    draw_toggle_row(
-                        true,
-                        528.0,
-                        "App in background",
-                        "",
-                        self.config.top_island.show_tray_btn,
-                    );
-                    draw_toggle_row(
-                        true,
-                        576.0,
-                        "Monitor risorse",
-                        "",
-                        self.config.top_island.show_sys_monitor,
-                    );
-                    draw_toggle_row(
-                        true,
-                        624.0,
-                        "Meteo",
-                        "",
-                        self.config.top_island.show_weather,
-                    );
-                    draw_toggle_row(
-                        true,
-                        672.0,
-                        "Freccia riduci (^)",
-                        "",
-                        self.config.top_island.show_collapse_btn,
-                    );
-                    draw_toggle_row(
-                        true,
-                        720.0,
-                        "Timer / Pomodoro",
-                        "",
-                        self.config.top_island.show_timer_btn,
-                    );
-                    draw_section("App in background", 772.0);
-                    let ts = self.config.top_island.tray_expand_style;
-                    draw_seg_row(
-                        794.0,
-                        &[
-                            ("Orizzontale", ts == TrayExpandStyle::Horizontal),
-                            ("Verticale", ts == TrayExpandStyle::Vertical),
-                        ],
-                    );
-                    let tp = self.config.top_island.tray_position;
-                    draw_seg_row(
-                        840.0,
-                        &[
-                            ("Sinistra", tp == TrayPosition::Left),
-                            ("Destra", tp == TrayPosition::Right),
-                        ],
-                    );
-
-                    // Card 5: Aspetto (Tinta unita / Sfumato SX -> DX + 2x5 Sfondo grid)
-                    draw_card(900.0, 1230.0);
-                    draw_section("Aspetto", 907.0);
-                    draw_section("Sfondo", 1026.0);
-                    let top_grad = self.config.top_island.bg_style_end.is_some();
-                    draw_seg_row(
-                        1050.0,
-                        &[
-                            ("Tinta unita", !top_grad),
-                            ("Sinistra (SX)", top_grad && !self.top_bg_edit_right),
-                            ("Destra (DX)", top_grad && self.top_bg_edit_right),
-                        ],
-                    );
-                    let top_active_swatch = if top_grad && self.top_bg_edit_right {
-                        self.config
-                            .top_island
-                            .bg_style_end
-                            .unwrap_or(self.config.top_island.bg_style)
-                    } else {
-                        self.config.top_island.bg_style
-                    };
-                    draw_bg_picker(1094.0, top_active_swatch);
-
-                    // Card 6: Notifiche Windows nella Pillola
-                    draw_card(1242.0, 1526.0);
-                    draw_section("Notifiche Windows", 1250.0);
-                    draw_toggle_row(
-                        false,
-                        1268.0,
-                        "Mostra notifiche nella Pillola",
-                        "Intercetta i toast di Windows 11",
-                        self.config.top_island.show_win_notifications,
-                    );
-                    draw_toggle_row(
-                        true,
-                        1316.0,
-                        "Mostra anteprima testo",
-                        "",
-                        self.config.top_island.notif_show_body,
-                    );
-                    draw_toggle_row(
-                        true,
-                        1364.0,
-                        "Nascondi toast nativo Windows",
-                        "",
-                        self.config.top_island.notif_hide_native_toast,
-                    );
-                    draw_seg_row(1476.0, &[("Invia notifica di test nella Pillola", false)]);
-
-                    // Card 7: Live Lyrics (LRCLIB)
-                    draw_card(1538.0, 1664.0);
-                    draw_section("Live Lyrics", 1546.0);
-                    draw_toggle_row(
-                        false,
-                        1564.0,
-                        "Testi nella Pillola superiore",
-                        "Mostra la riga sincronizzata in riproduzione",
-                        self.config.top_island.show_live_lyrics,
-                    );
-                    draw_toggle_row(
-                        true,
-                        1612.0,
-                        "Testi nella Music Card",
-                        "Vista sincronizzata a 3 righe sulla card",
-                        self.config.appearance.music_card_lyrics,
-                    );
-
-                    // Card 8: Stile Notch (Classic vs PixelPerch) + dimensioni e layout info
-                    draw_card(1676.0, 1938.0);
-                    draw_section("Stile Notch", 1684.0);
-                    let ns = self.config.top_island.notch_style;
-                    draw_seg_row(
-                        1712.0,
-                        &[
-                            ("Classic", ns == NotchStyle::Classic),
-                            ("PixelPerch", ns == NotchStyle::PixelPerch),
-                        ],
-                    );
-                    draw_section("Posizione Ora, Data e Meteo", 1804.0);
-                    let hl = self.config.top_island.perch_header_layout;
-                    draw_seg_row(
-                        1832.0,
-                        &[
-                            ("Standard", hl == PerchHeaderLayout::Standard),
-                            ("Centrato", hl == PerchHeaderLayout::Centered),
-                            ("Invertito", hl == PerchHeaderLayout::Reversed),
-                        ],
-                    );
-                    draw_toggle_row(
-                        true,
-                        1880.0,
-                        "Barra azioni rapide",
-                        "Controlli, Calendario, Meteo, Timer, Note",
-                        self.config.top_island.perch_show_quick_bar,
-                    );
-                }
-                SettingsTab::Start => {
-                    // Card 1: Generale Start
-                    draw_card(4.0, 160.0);
-                    draw_toggle_row(
-                        false,
-                        14.0,
-                        "Tasto Windows sul Dock",
-                        "",
-                        self.config.start_menu.show_dock_button,
-                    );
-                    draw_toggle_row(
-                        true,
-                        62.0,
-                        "Usa PillStart",
-                        "",
-                        self.config.start_menu.use_custom_start,
-                    );
-                    draw_toggle_row(
-                        true,
-                        110.0,
-                        "Intercetta tasto Win",
-                        "",
-                        self.config.start_menu.intercept_win_key,
-                    );
-
-                    // Card 2: Dimensioni
-                    draw_card(172.0, 346.0);
-                    draw_section("Dimensioni", 179.0);
-
-                    // Card 3: Sfondo
-                    draw_card(358.0, 570.0);
-                    draw_section("Sfondo", 366.0);
-                    let sm_grad = self.config.start_menu.bg_style_end.is_some();
-                    draw_seg_row(
-                        392.0,
-                        &[
-                            ("Tinta unita", !sm_grad),
-                            ("Sinistra (SX)", sm_grad && !self.start_bg_edit_right),
-                            ("Destra (DX)", sm_grad && self.start_bg_edit_right),
-                        ],
-                    );
-                    let sm_swatch = if sm_grad && self.start_bg_edit_right {
-                        self.config
-                            .start_menu
-                            .bg_style_end
-                            .unwrap_or(self.config.start_menu.bg_style)
-                    } else {
-                        self.config.start_menu.bg_style
-                    };
-                    draw_bg_picker(436.0, sm_swatch);
-
-                    // Card 4: Layout
-                    draw_card(582.0, 860.0);
-                    draw_section("Colonne Preferiti", 590.0);
-                    let cols = self.config.start_menu.pinned_cols;
-                    draw_seg_row(
-                        614.0,
-                        &[("4", cols == 4), ("5", cols == 5), ("6", cols == 6)],
-                    );
-                    draw_toggle_row(
-                        false,
-                        664.0,
-                        "Barra di ricerca",
-                        "",
-                        self.config.start_menu.show_search,
-                    );
-                    draw_toggle_row(
-                        true,
-                        712.0,
-                        "Preferiti",
-                        "",
-                        self.config.start_menu.show_pinned,
-                    );
-                    draw_toggle_row(
-                        true,
-                        760.0,
-                        "Tutte le app",
-                        "",
-                        self.config.start_menu.show_all_apps,
-                    );
-                    draw_toggle_row(
-                        true,
-                        808.0,
-                        "Utente & alimentazione",
-                        "",
-                        self.config.start_menu.show_footer,
-                    );
-                }
-                SettingsTab::Radiale => {
-                    // Card 1: Enable Radial Menu
-                    draw_card(4.0, 68.0);
-                    draw_toggle_row(
-                        false,
-                        12.0,
-                        "Menu radiale",
-                        "Click rotella sul desktop",
-                        self.config.radial_menu.enabled,
-                    );
-
-                    // Card 2: Customize all 6 slices
-                    draw_card(80.0, 440.0);
-                    draw_section("Spicchi", 88.0);
-                    let pos_labels = [
-                        "12h",
-                        "2h",
-                        "4h",
-                        "6h",
-                        "8h",
-                        "10h",
-                    ];
-                    for (i, pos_lbl) in pos_labels.iter().enumerate() {
-                        let mut pr = Self::radial_prev_rect(i);
-                        let mut nr = Self::radial_next_rect(i);
-                        let mut br = Self::radial_browse_rect(i);
-                        pr.top -= scroll;
-                        pr.bottom -= scroll;
-                        nr.top -= scroll;
-                        nr.bottom -= scroll;
-                        br.top -= scroll;
-                        br.bottom -= scroll;
-                        if i > 0 {
-                            if let Ok(bd) = &card_border {
-                                rt.DrawLine(
-                                    D2D_POINT_2F {
-                                        x: ox + 30.0,
-                                        y: pr.top - 12.0,
-                                    },
-                                    D2D_POINT_2F {
-                                        x: ox + pw - 34.0,
-                                        y: pr.top - 12.0,
-                                    },
-                                    bd,
-                                    1.0,
-                                    None,
-                                );
-                            }
-                        }
-                        if let Ok(wb) = &white_b {
-                            let pl: Vec<u16> = OsStr::new(pos_lbl).encode_wide().collect();
-                            rt.DrawText(
-                                &pl,
-                                &self.label_fmt,
-                                &D2D_RECT_F {
-                                    left: ox + 32.0,
-                                    top: pr.top,
-                                    right: pr.left - 8.0,
-                                    bottom: pr.bottom,
-                                },
-                                wb,
-                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                                DWRITE_MEASURING_MODE_NATURAL,
-                            );
-                        }
-                        // Prev `‹` and Next `›` buttons
-                        for (r, arrow) in [(pr, "‹"), (nr, "›")] {
-                            if let Ok(tb) = &track_b {
-                                rt.FillRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: r,
-                                        radiusX: 11.0,
-                                        radiusY: 11.0,
-                                    },
-                                    tb,
-                                );
-                            }
-                            if let Ok(wb) = &white_b {
-                                let aw: Vec<u16> = OsStr::new(arrow).encode_wide().collect();
-                                rt.DrawText(
-                                    &aw,
-                                    &self.center_fmt,
-                                    &r,
-                                    wb,
-                                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                                    DWRITE_MEASURING_MODE_NATURAL,
-                                );
-                            }
-                        }
-                        // Current action / custom app label badge between ‹ and ›
-                        let act_r = D2D_RECT_F {
-                            left: pr.right + 4.0,
-                            top: pr.top,
-                            right: nr.left - 4.0,
-                            bottom: pr.bottom,
-                        };
-                        let is_custom = self.config.radial_menu.slices[i].custom_path.is_some();
-                        if let Ok(cb) = &card_bg {
-                            rt.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: act_r,
-                                    radiusX: 11.0,
-                                    radiusY: 11.0,
-                                },
-                                cb,
-                            );
-                        }
-                        if is_custom {
-                            if let Ok(ab) = &accent_b {
-                                rt.DrawRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: act_r,
-                                        radiusX: 11.0,
-                                        radiusY: 11.0,
-                                    },
-                                    ab,
-                                    1.2,
-                                    None,
-                                );
-                            }
-                        }
-                        if let Ok(wb) = &white_b {
-                            let disp = self.config.radial_menu.slices[i].display_label();
-                            let al: Vec<u16> = OsStr::new(&disp).encode_wide().collect();
-                            rt.DrawText(
-                                &al,
-                                &self.val_fmt,
-                                &act_r,
-                                wb,
-                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                                DWRITE_MEASURING_MODE_NATURAL,
-                            );
-                        }
-                        // `Sfoglia` button to pick any custom .exe / .lnk / file
-                        if let Ok(tb) = &track_b {
-                            rt.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: br,
-                                    radiusX: 11.0,
-                                    radiusY: 11.0,
-                                },
-                                tb,
-                            );
-                        }
-                        if let Ok(wb) = &white_b {
-                            let sw: Vec<u16> = OsStr::new("Sfoglia").encode_wide().collect();
-                            rt.DrawText(
-                                &sw,
-                                &self.val_fmt,
-                                &br,
-                                wb,
-                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                                DWRITE_MEASURING_MODE_NATURAL,
-                            );
-                        }
-                    }
-
-                    // Dedicated Reset Button for Radial Menu
-                    let mut rr = Self::radial_reset_rect();
-                    rr.top -= scroll;
-                    rr.bottom -= scroll;
-                    if let Ok(tb) = &track_b {
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: rr,
-                                radiusX: 16.0,
-                                radiusY: 16.0,
-                            },
-                            tb,
-                        );
-                    }
-                    if let Ok(wb) = &white_b {
-                        let rw: Vec<u16> = OsStr::new("Ripristina")
-                            .encode_wide()
-                            .collect();
-                        rt.DrawText(
-                            &rw,
-                            &self.center_fmt,
-                            &rr,
-                            wb,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
-                    }
-                }
-                SettingsTab::Effetti => {
-                    // Card 1: Temi
-                    draw_card(4.0, 88.0);
-                    draw_section("Temi rapidi", 12.0);
-                    draw_seg_row(
-                        40.0,
-                        &[
-                            (ThemePreset::ObsidianMinimal.label(), false),
-                            (ThemePreset::IceNord.label(), false),
-                            (ThemePreset::NeonViolet.label(), false),
-                            (ThemePreset::LiquidGlass.label(), false),
-                        ],
-                    );
-
-                    // Card 2: Musica
-                    draw_card(100.0, 294.0);
-                    draw_section("Musica", 107.0);
-                    draw_toggle_row(
-                        false,
-                        126.0,
-                        "Modulo musica",
-                        "",
-                        self.config.appearance.show_music_pill,
-                    );
-                    draw_section("Posizione", 174.0);
-                    let mp = self.config.music_card.position;
-                    draw_seg_row(
-                        198.0,
-                        &[
-                            ("Dock SX", mp == MusicPosition::DockLeft),
-                            ("Dock DX", mp == MusicPosition::DockRight),
-                            ("Flottante", mp == MusicPosition::Floating),
-                        ],
-                    );
-                    let mc_corner = self.config.music_card.corner;
-                    let is_float = mp == MusicPosition::Floating;
-                    draw_seg_row(
-                        244.0,
-                        &[
-                            ("Alto SX", is_float && mc_corner == MusicCardCorner::TopLeft),
-                            ("Alto DX", is_float && mc_corner == MusicCardCorner::TopRight),
-                            (
-                                "Basso SX",
-                                is_float && mc_corner == MusicCardCorner::BottomLeft,
-                            ),
-                            (
-                                "Basso DX",
-                                is_float && mc_corner == MusicCardCorner::BottomRight,
-                            ),
-                        ],
-                    );
-
-                    // Card 3: Effetti & Moduli
-                    draw_card(306.0, 684.0);
-                    draw_toggle_row(
-                        false,
-                        316.0,
-                        "OSD Volume & Luminosità",
-                        "",
-                        self.config.appearance.show_osd,
-                    );
-                    draw_toggle_row(
-                        true,
-                        364.0,
-                        "Magnification",
-                        "",
-                        self.config.appearance.magnification_enabled,
-                    );
-                    draw_toggle_row(
-                        true,
-                        412.0,
-                        "Ferrofluid musica",
-                        "",
-                        self.config.appearance.audio_visualizer_enabled,
-                    );
-                    draw_toggle_row(
-                        true,
-                        460.0,
-                        "Eventi pillola",
-                        "",
-                        self.config.appearance.island_events_enabled,
-                    );
-
-                    // Card 4: Bordo finestra
-                    draw_card(696.0, 936.0);
-                    draw_section("Bordo finestra", 703.0);
-                    draw_toggle_row(
-                        false,
-                        716.0,
-                        "Bordo attivo",
-                        "",
-                        self.config.appearance.active_window_border,
-                    );
-                    draw_toggle_row(
-                        true,
-                        764.0,
-                        "Gradiente Aurora",
-                        "",
-                        self.config.appearance.border_aurora,
-                    );
-
-                    // Card 5: Focus Dimmer
-                    draw_card(948.0, 1076.0);
-                    draw_section("Focus Dimmer", 955.0);
-                    draw_toggle_row(
-                        false,
-                        968.0,
-                        "Oscura sfondo",
-                        "",
-                        self.config.appearance.focus_dimmer_enabled,
-                    );
-
-                    // Card 6: Colore accento
-                    draw_card(1088.0, 1234.0);
-                    draw_section("Colore accento", 1104.0);
-                    let names = ["Ghiaccio", "Blu", "Viola", "Smeraldo", "Ambra", "Rosa"];
-                    for (i, &color) in AccentColor::ALL.iter().enumerate() {
-                        let mut sr = Self::swatch_rect(i);
-                        sr.top -= scroll;
-                        sr.bottom -= scroll;
-                        let selected = color == self.config.appearance.accent_color;
-                        if selected {
-                            if let Ok(tb) = &track_b {
-                                rt.FillRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: sr,
-                                        radiusX: 12.0,
-                                        radiusY: 12.0,
-                                    },
-                                    tb,
-                                );
-                            }
-                        }
-                        let cx = (sr.left + sr.right) * 0.5;
-                        let cy = sr.top + 22.0;
-                        let (cr, cg, cb_v) = color.rgb();
-                        if let Ok(sb) = rt.CreateSolidColorBrush(
-                            &D2D1_COLOR_F {
-                                r: cr,
-                                g: cg,
-                                b: cb_v,
-                                a: 0.98,
-                            },
-                            None,
-                        ) {
-                            rt.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: D2D_POINT_2F { x: cx, y: cy },
-                                    radiusX: 11.0,
-                                    radiusY: 11.0,
-                                },
-                                &sb,
-                            );
-                        }
-                        if selected {
-                            if let Ok(wb) = &white_b {
-                                rt.DrawEllipse(
-                                    &D2D1_ELLIPSE {
-                                        point: D2D_POINT_2F { x: cx, y: cy },
-                                        radiusX: 14.0,
-                                        radiusY: 14.0,
-                                    },
-                                    wb,
-                                    1.6,
-                                    None,
-                                );
-                            }
-                        }
-                        if let Ok(tb) = if selected { &white_b } else { &muted_b } {
-                            let nw: Vec<u16> = OsStr::new(names[i]).encode_wide().collect();
-                            rt.DrawText(
-                                &nw,
-                                &self.val_fmt,
-                                &D2D_RECT_F {
-                                    left: sr.left,
-                                    top: sr.bottom - 20.0,
-                                    right: sr.right,
-                                    bottom: sr.bottom - 2.0,
-                                },
-                                tb,
-                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                                DWRITE_MEASURING_MODE_NATURAL,
-                            );
-                        }
-                    }
-
-                    // Card 7: Timer
-                    draw_card(1246.0, 1406.0);
-                    draw_section("Timer", 1254.0);
-                    draw_toggle_row(
-                        false,
-                        1272.0,
-                        "Suono fine timer",
-                        "",
-                        self.config.top_island.timer_sound,
-                    );
-                    draw_section("Preset rapidi", 1322.0);
-                    let tp = self.config.top_island.timer_presets;
-                    draw_seg_row(
-                        1346.0,
-                        &[
-                            ("5 / 15 / 25m", tp == [5, 15, 25]),
-                            ("10 / 20 / 45m", tp == [10, 20, 45]),
-                            ("15 / 30 / 60m", tp == [15, 30, 60]),
-                        ],
-                    );
-
-                    // Card 8: Note desktop
-                    draw_card(1418.0, 1816.0);
-                    draw_section("Note desktop", 1426.0);
-                    draw_toggle_row(
-                        false,
-                        1444.0,
-                        "Note rapide",
-                        "Ctrl + click destro sul desktop",
-                        self.config.sticky_note.enabled,
-                    );
-                    draw_toggle_row(
-                        true,
-                        1492.0,
-                        "Sempre in primo piano",
-                        "",
-                        self.config.sticky_note.always_on_top,
-                    );
-                    draw_toggle_row(
-                        true,
-                        1540.0,
-                        "Blocca posizione",
-                        "",
-                        self.config.sticky_note.locked,
-                    );
-
-                    // Card 9: Accento dinamico dal Wallpaper (Material You)
-                    draw_card(1828.0, 2062.0);
-                    draw_section("Accento dinamico (Wallpaper)", 1836.0);
-                    draw_toggle_row(
-                        false,
-                        1854.0,
-                        "Colore accento dallo sfondo",
-                        "Estrae il colore dominante stile Material You",
-                        self.config.appearance.wallpaper_accent_enabled,
-                    );
-                    draw_toggle_row(
-                        true,
-                        1902.0,
-                        "Aggiornamento automatico",
-                        "",
-                        self.config.appearance.wallpaper_accent_auto_refresh,
-                    );
-                    draw_seg_row(2012.0, &[("Aggiorna colore dallo sfondo ora", false)]);
-
-                    // Card 10: Alt+Tab in Vetro (DWM)
-                    draw_card(2074.0, 2680.0);
-                    draw_section("Alt+Tab (Switcher finestre)", 2082.0);
-                    draw_seg_row(
-                        2104.0,
-                        &[
-                            ("PillDock Glass", self.config.alt_tab.enabled),
-                            ("Windows nativo", !self.config.alt_tab.enabled),
-                        ],
-                    );
-                    draw_toggle_row(
-                        true,
-                        2148.0,
-                        "Anteprime live DWM",
-                        "",
-                        self.config.alt_tab.live_previews,
-                    );
-                    draw_toggle_row(
-                        true,
-                        2196.0,
-                        "Pulsante chiudi (×) sulle card",
-                        "",
-                        self.config.alt_tab.show_close_btn,
-                    );
-                    draw_section("Stile switcher", 2248.0);
-                    let ats = self.config.alt_tab.style;
-                    draw_seg_row(
-                        2272.0,
-                        &[
-                            ("Griglia", ats == AltTabStyle::Grid),
-                            ("Panorama", ats == AltTabStyle::Panorama),
-                            ("Helix", ats == AltTabStyle::Helix),
-                        ],
-                    );
-                    draw_section("Colonne griglia", 2314.0);
-                    let ac = self.config.alt_tab.max_columns;
-                    draw_seg_row(
-                        2336.0,
-                        &[
-                            ("3 colonne", ac == 3),
-                            ("4 colonne", ac == 4),
-                            ("5 colonne", ac == 5),
-                        ],
-                    );
-                    draw_section("Sfondo Alt+Tab", 2502.0);
-                    draw_bg_picker(2526.0, self.config.alt_tab.bg_style);
-                }
-                SettingsTab::Sistema => {
-                    draw_card(4.0, 180.0);
-                    draw_toggle_row(
-                        false,
-                        14.0,
-                        "Nascondi taskbar Windows",
-                        "Ripristino: Ctrl+Alt+Shift+R",
-                        self.config.behavior.hide_native_taskbar,
-                    );
-                    draw_toggle_row(
-                        true,
-                        74.0,
-                        "Modalità gioco",
-                        "",
-                        self.config.behavior.hide_on_fullscreen,
-                    );
-                    draw_toggle_row(
-                        true,
-                        122.0,
-                        "Avvia con Windows",
-                        "",
-                        self.autostart,
-                    );
-                }
-            }
-
-            // 7. Render all active sliders on the current tab (shifted by -scroll)
-            for (id, label, val_str, frac) in &sliders {
-                let mut tr = Self::slider_track_rect(*id);
-                tr.top -= scroll;
-                tr.bottom -= scroll;
-                let label_top = tr.top - 29.0;
-
-                if let Ok(wb) = &white_b {
-                    let lw: Vec<u16> = OsStr::new(label).encode_wide().collect();
-                    rt.DrawText(
-                        &lw,
-                        &self.label_fmt,
-                        &D2D_RECT_F {
-                            left: tr.left,
-                            top: label_top,
-                            right: tr.right - 74.0,
-                            bottom: tr.top - 6.0,
-                        },
-                        wb,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                }
-
-                let badge_r = D2D_RECT_F {
-                    left: tr.right - 64.0,
-                    top: label_top,
-                    right: tr.right,
-                    bottom: tr.top - 6.0,
-                };
-                if let Ok(tb) = &track_b {
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: badge_r,
-                            radiusX: 9.0,
-                            radiusY: 9.0,
-                        },
-                        tb,
-                    );
-                }
-                if let Ok(wb) = &white_b {
-                    let vw: Vec<u16> = OsStr::new(val_str).encode_wide().collect();
-                    rt.DrawText(
-                        &vw,
-                        &self.val_fmt,
-                        &badge_r,
-                        wb,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                }
-
-                if let Ok(tb) = &track_b {
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: tr,
-                            radiusX: 3.5,
-                            radiusY: 3.5,
-                        },
-                        tb,
-                    );
-                }
-                let knob_x = tr.left + (tr.right - tr.left) * (*frac);
-                if let Ok(ab) = &accent_b {
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: tr.left,
-                                top: tr.top,
-                                right: knob_x.max(tr.left + 4.0),
-                                bottom: tr.bottom,
-                            },
-                            radiusX: 3.5,
-                            radiusY: 3.5,
-                        },
-                        ab,
-                    );
-                }
-                if let Ok(wb) = &white_b {
-                    rt.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F {
-                                x: knob_x,
-                                y: (tr.top + tr.bottom) * 0.5,
-                            },
-                            radiusX: 7.5,
-                            radiusY: 7.5,
-                        },
-                        wb,
-                    );
+                for row in &card.rows {
+                    self.draw_row(&pal, row, scroll);
                 }
             }
 
             rt.PopAxisAlignedClip();
 
-            // 8. Sleek thin scrollbar indicator when tab is scrollable
-            if max_s > 0.0 {
-                let total_h = Self::content_height(self.tab);
-                let track_h = VIEWPORT_H - 16.0;
-                let thumb_h = (track_h * (VIEWPORT_H / total_h)).clamp(36.0, track_h);
-                let thumb_y = vp_top + 8.0 + (track_h - thumb_h) * (scroll / max_s);
+            // 8. Interactive scrollbar
+            if let Some(thumb) = self.scrollbar_thumb_rect(layout.total_height, scroll) {
+                let active_sb =
+                    self.dragging_scrollbar || self.hover_target == Some(HitTarget::Scrollbar);
+                let sb_alpha = if active_sb { 0.44 } else { 0.22 };
+                let sb_rgb = if bg_is_light { 0.1 } else { 1.0 };
                 if let Ok(sb) = rt.CreateSolidColorBrush(
                     &D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.24,
+                        r: sb_rgb,
+                        g: sb_rgb,
+                        b: sb_rgb,
+                        a: sb_alpha,
                     },
                     None,
                 ) {
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: ox + pw - 11.0,
-                                top: thumb_y,
-                                right: ox + pw - 7.0,
-                                bottom: thumb_y + thumb_h,
-                            },
-                            radiusX: 2.0,
-                            radiusY: 2.0,
+                            rect: thumb,
+                            radiusX: 3.0,
+                            radiusY: 3.0,
                         },
                         &sb,
                     );
                 }
             }
 
-            // 9. Fixed footer buttons on Sistema tab
-            if self.tab == SettingsTab::Sistema {
-                for (r, lbl) in [
-                    (Self::reset_btn_rect(), "Ripristina predefiniti"),
-                    (Self::json_btn_rect(), "Apri config.json"),
-                ] {
-                    if let Ok(tb) = &track_b {
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: r,
-                                radiusX: 16.0,
-                                radiusY: 16.0,
-                            },
-                            tb,
-                        );
-                    }
-                    if let Ok(wb) = &white_b {
-                        let lw: Vec<u16> = OsStr::new(lbl).encode_wide().collect();
-                        rt.DrawText(
-                            &lw,
-                            &self.center_fmt,
-                            &r,
-                            wb,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
-                    }
-                }
-            }
+            // 9. Subtle bottom-right resize grip
+            let grip_active =
+                (self.resizing_edges | self.hover_resize_edges) == (RESIZE_R | RESIZE_B);
+            let grip_brush = if grip_active {
+                &pal.accent
+            } else {
+                &pal.disabled_muted
+            };
+            let gx = ox + pw - 9.0;
+            let gy = oy + ph - 9.0;
+            rt.DrawLine(
+                D2D_POINT_2F { x: gx - 7.0, y: gy },
+                D2D_POINT_2F { x: gx, y: gy - 7.0 },
+                grip_brush,
+                1.2,
+                None,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F { x: gx - 3.5, y: gy },
+                D2D_POINT_2F { x: gx, y: gy - 3.5 },
+                grip_brush,
+                1.2,
+                None,
+            );
 
             let _ = rt.EndDraw(None, None);
         }
 
-        surf.present(self.hwnd, self.pos_x, self.pos_y);
+        if let Some(surf) = &self.surface {
+            surf.present(self.hwnd, self.pos_x, self.pos_y);
+        }
+    }
+
+    unsafe fn draw_sidebar(&self, pal: &Palette, ox: f32, oy: f32) {
+        let rt = &self.rt;
+
+        // Pill logo mark + app name
+        let mark_r = D2D_RECT_F {
+            left: ox + 20.0,
+            top: oy + 24.0,
+            right: ox + 42.0,
+            bottom: oy + 38.0,
+        };
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: mark_r,
+                radiusX: 7.0,
+                radiusY: 7.0,
+            },
+            &pal.accent,
+        );
+        rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: ox + 35.0,
+                    y: oy + 31.0,
+                },
+                radiusX: 3.0,
+                radiusY: 3.0,
+            },
+            &pal.on_accent,
+        );
+        draw_text(
+            rt,
+            "PillDock",
+            &self.brand_fmt,
+            D2D_RECT_F {
+                left: ox + 50.0,
+                top: oy + 18.0,
+                right: ox + SIDEBAR_W - 12.0,
+                bottom: oy + 44.0,
+            },
+            &pal.text,
+        );
+
+        // Navigation entries
+        for (idx, &tab) in SettingsTab::ALL.iter().enumerate() {
+            let r = Self::sidebar_tab_rect(idx);
+            let active = self.tab == tab;
+            let hovered = self.hover_target == Some(HitTarget::SidebarTab(tab));
+
+            if active {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: r,
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    },
+                    &pal.accent_soft,
+                );
+                // Semantic active indicator bar
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: r.left + 2.0,
+                            top: r.top + 8.0,
+                            right: r.left + 5.0,
+                            bottom: r.bottom - 8.0,
+                        },
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    &pal.accent,
+                );
+            } else if hovered {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: r,
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    },
+                    &pal.row_hover,
+                );
+            }
+
+            let icon_brush = if active { &pal.accent } else { &pal.muted };
+            let text_brush = if active { &pal.text } else { &pal.muted };
+            draw_tab_icon(rt, tab, r.left + 21.0, (r.top + r.bottom) * 0.5, icon_brush);
+            draw_text(
+                rt,
+                tab.label(),
+                &self.sidebar_fmt,
+                D2D_RECT_F {
+                    left: r.left + 38.0,
+                    top: r.top,
+                    right: r.right - 8.0,
+                    bottom: r.bottom,
+                },
+                text_brush,
+            );
+        }
+
+        // Subtle shortcut hint at bottom of sidebar
+        draw_text(
+            rt,
+            "ESC per chiudere",
+            &self.desc_fmt,
+            D2D_RECT_F {
+                left: ox + 20.0,
+                top: oy + self.panel_h as f32 - 34.0,
+                right: ox + SIDEBAR_W - 14.0,
+                bottom: oy + self.panel_h as f32 - 14.0,
+            },
+            &pal.disabled_muted,
+        );
+    }
+
+    unsafe fn draw_page_header(&self, pal: &Palette, ox: f32, oy: f32, pw: f32) {
+        let rt = &self.rt;
+        let hl = ox + SIDEBAR_W + 24.0;
+        let hr = ox + pw - 60.0;
+
+        draw_text(
+            rt,
+            self.tab.label(),
+            &self.page_title_fmt,
+            D2D_RECT_F {
+                left: hl,
+                top: oy + 14.0,
+                right: hr,
+                bottom: oy + 40.0,
+            },
+            &pal.text,
+        );
+        draw_text(
+            rt,
+            self.tab.subtitle(),
+            &self.desc_fmt,
+            D2D_RECT_F {
+                left: hl,
+                top: oy + 40.0,
+                right: hr,
+                bottom: oy + 60.0,
+            },
+            &pal.muted,
+        );
+
+        // Close button
+        let cr = self.close_btn_rect();
+        let ccx = (cr.left + cr.right) * 0.5;
+        let ccy = (cr.top + cr.bottom) * 0.5;
+        let close_hover = self.hover_target == Some(HitTarget::CloseBtn);
+        let close_bg = if close_hover {
+            &pal.danger
+        } else {
+            &pal.control_bg
+        };
+        rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: ccx, y: ccy },
+                radiusX: 13.0,
+                radiusY: 13.0,
+            },
+            close_bg,
+        );
+        let x_brush = if close_hover { &pal.white } else { &pal.text };
+        let d = 4.4;
+        rt.DrawLine(
+            D2D_POINT_2F { x: ccx - d, y: ccy - d },
+            D2D_POINT_2F { x: ccx + d, y: ccy + d },
+            x_brush,
+            1.6,
+            None,
+        );
+        rt.DrawLine(
+            D2D_POINT_2F { x: ccx + d, y: ccy - d },
+            D2D_POINT_2F { x: ccx - d, y: ccy + d },
+            x_brush,
+            1.6,
+            None,
+        );
+
+        // Header bottom divider
+        rt.DrawLine(
+            D2D_POINT_2F {
+                x: ox + SIDEBAR_W + 1.0,
+                y: oy + PAGE_HEADER_H,
+            },
+            D2D_POINT_2F {
+                x: ox + pw - 1.0,
+                y: oy + PAGE_HEADER_H,
+            },
+            &pal.divider,
+            1.0,
+            None,
+        );
+    }
+
+    unsafe fn draw_row(&self, pal: &Palette, row: &RowLayout, scroll: f32) {
+        let rt = &self.rt;
+        let draw_div = |row_rect: D2D_RECT_F| {
+            rt.DrawLine(
+                D2D_POINT_2F {
+                    x: row_rect.left + 16.0,
+                    y: row_rect.top - scroll,
+                },
+                D2D_POINT_2F {
+                    x: row_rect.right - 16.0,
+                    y: row_rect.top - scroll,
+                },
+                &pal.divider,
+                1.0,
+                None,
+            );
+        };
+
+        match row {
+            RowLayout::Toggle {
+                id,
+                row_rect,
+                toggle_rect,
+                title,
+                desc,
+                value,
+                enabled,
+                show_div,
+            } => {
+                if *show_div {
+                    draw_div(*row_rect);
+                }
+                let r = shift_rect(*row_rect, scroll);
+                let tr = shift_rect(*toggle_rect, scroll);
+                let hovered = *enabled && self.hover_target == Some(HitTarget::Toggle(*id));
+                if hovered {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: r.left + 6.0,
+                                top: r.top + 3.0,
+                                right: r.right - 6.0,
+                                bottom: r.bottom - 3.0,
+                            },
+                            radiusX: 10.0,
+                            radiusY: 10.0,
+                        },
+                        &pal.row_hover,
+                    );
+                }
+
+                let t_brush = if *enabled {
+                    &pal.text
+                } else {
+                    &pal.disabled_text
+                };
+                let d_brush = if *enabled {
+                    &pal.muted
+                } else {
+                    &pal.disabled_muted
+                };
+                draw_text(
+                    rt,
+                    title,
+                    &self.label_fmt,
+                    D2D_RECT_F {
+                        left: r.left + 16.0,
+                        top: r.top + 8.0,
+                        right: tr.left - 14.0,
+                        bottom: r.top + 28.0,
+                    },
+                    t_brush,
+                );
+                draw_text(
+                    rt,
+                    desc,
+                    &self.desc_fmt,
+                    D2D_RECT_F {
+                        left: r.left + 16.0,
+                        top: r.top + 28.0,
+                        right: tr.left - 14.0,
+                        bottom: r.top + 46.0,
+                    },
+                    d_brush,
+                );
+
+                // Toggle pill
+                let h = tr.bottom - tr.top;
+                let pill_rr = D2D1_ROUNDED_RECT {
+                    rect: tr,
+                    radiusX: h * 0.5,
+                    radiusY: h * 0.5,
+                };
+                let bg = if !*enabled {
+                    if *value {
+                        &pal.accent_soft
+                    } else {
+                        &pal.divider
+                    }
+                } else if *value {
+                    &pal.accent
+                } else if hovered {
+                    &pal.control_hover
+                } else {
+                    &pal.control_bg
+                };
+                rt.FillRoundedRectangle(&pill_rr, bg);
+
+                let kx = if *value {
+                    tr.right - h * 0.5
+                } else {
+                    tr.left + h * 0.5
+                };
+                let knob_b = if !*enabled {
+                    &pal.disabled_text
+                } else if *value {
+                    &pal.on_accent
+                } else {
+                    &pal.knob
+                };
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: kx,
+                            y: (tr.top + tr.bottom) * 0.5,
+                        },
+                        radiusX: h * 0.36,
+                        radiusY: h * 0.36,
+                    },
+                    knob_b,
+                );
+            }
+            RowLayout::Slider {
+                id,
+                row_rect,
+                track_rect,
+                badge_rect,
+                title,
+                desc,
+                val_str,
+                frac,
+                enabled,
+                show_div,
+            } => {
+                if *show_div {
+                    draw_div(*row_rect);
+                }
+                let r = shift_rect(*row_rect, scroll);
+                let tr = shift_rect(*track_rect, scroll);
+                let br = shift_rect(*badge_rect, scroll);
+                let active = *enabled
+                    && (self.active_slider == Some(*id)
+                        || self.hover_target == Some(HitTarget::Slider(*id)));
+
+                let t_brush = if *enabled {
+                    &pal.text
+                } else {
+                    &pal.disabled_text
+                };
+                let d_brush = if *enabled {
+                    &pal.muted
+                } else {
+                    &pal.disabled_muted
+                };
+
+                draw_text(
+                    rt,
+                    title,
+                    &self.label_fmt,
+                    D2D_RECT_F {
+                        left: r.left + 16.0,
+                        top: r.top + 8.0,
+                        right: br.left - 10.0,
+                        bottom: r.top + 26.0,
+                    },
+                    t_brush,
+                );
+                draw_text(
+                    rt,
+                    desc,
+                    &self.desc_fmt,
+                    D2D_RECT_F {
+                        left: r.left + 16.0,
+                        top: r.top + 25.0,
+                        right: br.left - 10.0,
+                        bottom: r.top + 42.0,
+                    },
+                    d_brush,
+                );
+
+                // Value badge
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: br,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    },
+                    if active {
+                        &pal.accent_soft
+                    } else {
+                        &pal.control_bg
+                    },
+                );
+                draw_text(rt, val_str, &self.val_fmt, br, t_brush);
+
+                // Track
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: tr,
+                        radiusX: 3.0,
+                        radiusY: 3.0,
+                    },
+                    &pal.control_bg,
+                );
+                let knob_x = tr.left + (tr.right - tr.left) * (*frac);
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: tr.left,
+                            top: tr.top,
+                            right: knob_x.max(tr.left + 4.0),
+                            bottom: tr.bottom,
+                        },
+                        radiusX: 3.0,
+                        radiusY: 3.0,
+                    },
+                    if *enabled {
+                        &pal.accent
+                    } else {
+                        &pal.accent_soft
+                    },
+                );
+
+                let kr = if active { 8.5 } else { 7.0 };
+                let ky = (tr.top + tr.bottom) * 0.5;
+                if active {
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: knob_x, y: ky },
+                            radiusX: kr + 3.5,
+                            radiusY: kr + 3.5,
+                        },
+                        &pal.accent_soft,
+                    );
+                }
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: knob_x, y: ky },
+                        radiusX: kr,
+                        radiusY: kr,
+                    },
+                    if *enabled {
+                        &pal.knob
+                    } else {
+                        &pal.disabled_text
+                    },
+                );
+            }
+            RowLayout::Segmented {
+                id,
+                row_rect,
+                title,
+                title_rect,
+                buttons,
+                hint,
+                hint_rect,
+                enabled,
+                show_div,
+            } => {
+                if *show_div {
+                    draw_div(*row_rect);
+                }
+                if let (Some(t), Some(tr)) = (title, title_rect) {
+                    draw_text(
+                        rt,
+                        t,
+                        &self.label_fmt,
+                        shift_rect(*tr, scroll),
+                        if *enabled {
+                            &pal.text
+                        } else {
+                            &pal.disabled_text
+                        },
+                    );
+                }
+                for (i, (br, lbl, active)) in buttons.iter().enumerate() {
+                    let r = shift_rect(*br, scroll);
+                    let hovered =
+                        *enabled && self.hover_target == Some(HitTarget::Segmented(*id, i));
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: r,
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    };
+                    let bg = if !*enabled {
+                        if *active {
+                            &pal.accent_soft
+                        } else {
+                            &pal.divider
+                        }
+                    } else if *active {
+                        &pal.accent
+                    } else if hovered {
+                        &pal.control_hover
+                    } else {
+                        &pal.control_bg
+                    };
+                    rt.FillRoundedRectangle(&rr, bg);
+                    let tb = if !*enabled {
+                        &pal.disabled_text
+                    } else if *active {
+                        &pal.on_accent
+                    } else {
+                        &pal.text
+                    };
+                    draw_text(rt, lbl, &self.center_fmt, r, tb);
+                }
+                draw_text(
+                    rt,
+                    hint,
+                    &self.desc_fmt,
+                    shift_rect(*hint_rect, scroll),
+                    if *enabled {
+                        &pal.muted
+                    } else {
+                        &pal.disabled_muted
+                    },
+                );
+            }
+            RowLayout::BgPicker {
+                target,
+                row_rect,
+                mode_buttons,
+                swatches,
+                hint,
+                hint_rect,
+                enabled,
+                show_div,
+            } => {
+                if *show_div {
+                    draw_div(*row_rect);
+                }
+                for (i, (br, lbl, active)) in mode_buttons.iter().enumerate() {
+                    let r = shift_rect(*br, scroll);
+                    let hovered =
+                        *enabled && self.hover_target == Some(HitTarget::BgMode(*target, i));
+                    let bg = if !*enabled {
+                        if *active {
+                            &pal.accent_soft
+                        } else {
+                            &pal.divider
+                        }
+                    } else if *active {
+                        &pal.accent
+                    } else if hovered {
+                        &pal.control_hover
+                    } else {
+                        &pal.control_bg
+                    };
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: r,
+                            radiusX: 10.0,
+                            radiusY: 10.0,
+                        },
+                        bg,
+                    );
+                    let tb = if !*enabled {
+                        &pal.disabled_text
+                    } else if *active {
+                        &pal.on_accent
+                    } else {
+                        &pal.text
+                    };
+                    draw_text(rt, lbl, &self.center_fmt, r, tb);
+                }
+
+                for (i, (sr, style, selected)) in swatches.iter().enumerate() {
+                    let r = shift_rect(*sr, scroll);
+                    let hovered =
+                        *enabled && self.hover_target == Some(HitTarget::BgSwatch(*target, i));
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: r,
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    };
+                    if *selected {
+                        rt.FillRoundedRectangle(&rr, &pal.accent_soft);
+                        rt.DrawRoundedRectangle(
+                            &rr,
+                            if *enabled {
+                                &pal.accent
+                            } else {
+                                &pal.disabled_muted
+                            },
+                            1.5,
+                            None,
+                        );
+                    } else if hovered {
+                        rt.FillRoundedRectangle(&rr, &pal.row_hover);
+                        rt.DrawRoundedRectangle(&rr, &pal.card_border, 1.0, None);
+                    } else {
+                        rt.DrawRoundedRectangle(&rr, &pal.card_border, 1.0, None);
+                    }
+
+                    let cx = (r.left + r.right) * 0.5;
+                    let cy = r.top + 20.0;
+                    let (cr, cg, cb) = style.swatch_rgb();
+                    if let Ok(sb) = rt.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: cr,
+                            g: cg,
+                            b: cb,
+                            a: if *enabled { 0.96 } else { 0.40 },
+                        },
+                        None,
+                    ) {
+                        let pill = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: cx - 18.0,
+                                top: cy - 8.0,
+                                right: cx + 18.0,
+                                bottom: cy + 8.0,
+                            },
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        };
+                        rt.FillRoundedRectangle(&pill, &sb);
+                        rt.DrawRoundedRectangle(&pill, &pal.card_border, 1.0, None);
+                    }
+
+                    let tb = if !*enabled {
+                        &pal.disabled_muted
+                    } else if *selected {
+                        &pal.text
+                    } else {
+                        &pal.muted
+                    };
+                    draw_text(
+                        rt,
+                        style.label(),
+                        &self.val_fmt,
+                        D2D_RECT_F {
+                            left: r.left + 2.0,
+                            top: r.bottom - 20.0,
+                            right: r.right - 2.0,
+                            bottom: r.bottom - 3.0,
+                        },
+                        tb,
+                    );
+                }
+
+                draw_text(
+                    rt,
+                    hint,
+                    &self.desc_fmt,
+                    shift_rect(*hint_rect, scroll),
+                    if *enabled {
+                        &pal.muted
+                    } else {
+                        &pal.disabled_muted
+                    },
+                );
+            }
+            RowLayout::AccentSwatches {
+                row_rect,
+                swatches,
+                hint,
+                hint_rect,
+                show_div,
+            } => {
+                if *show_div {
+                    draw_div(*row_rect);
+                }
+                for (i, (sr, color, name, selected)) in swatches.iter().enumerate() {
+                    let r = shift_rect(*sr, scroll);
+                    let hovered = self.hover_target == Some(HitTarget::AccentSwatch(i));
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: r,
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    };
+                    if *selected {
+                        rt.FillRoundedRectangle(&rr, &pal.accent_soft);
+                        rt.DrawRoundedRectangle(&rr, &pal.accent, 1.5, None);
+                    } else if hovered {
+                        rt.FillRoundedRectangle(&rr, &pal.row_hover);
+                        rt.DrawRoundedRectangle(&rr, &pal.card_border, 1.0, None);
+                    } else {
+                        rt.DrawRoundedRectangle(&rr, &pal.card_border, 1.0, None);
+                    }
+
+                    let cx = (r.left + r.right) * 0.5;
+                    let cy = r.top + 22.0;
+                    let (cr, cg, cb) = color.rgb();
+                    if let Ok(sb) = rt.CreateSolidColorBrush(
+                        &D2D1_COLOR_F {
+                            r: cr,
+                            g: cg,
+                            b: cb,
+                            a: 0.98,
+                        },
+                        None,
+                    ) {
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: cx, y: cy },
+                                radiusX: 11.0,
+                                radiusY: 11.0,
+                            },
+                            &sb,
+                        );
+                    }
+                    if *selected {
+                        rt.DrawEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: cx, y: cy },
+                                radiusX: 14.5,
+                                radiusY: 14.5,
+                            },
+                            &pal.text,
+                            1.5,
+                            None,
+                        );
+                    }
+                    draw_text(
+                        rt,
+                        name,
+                        &self.val_fmt,
+                        D2D_RECT_F {
+                            left: r.left,
+                            top: r.bottom - 20.0,
+                            right: r.right,
+                            bottom: r.bottom - 3.0,
+                        },
+                        if *selected { &pal.text } else { &pal.muted },
+                    );
+                }
+                draw_text(
+                    rt,
+                    hint,
+                    &self.desc_fmt,
+                    shift_rect(*hint_rect, scroll),
+                    &pal.muted,
+                );
+            }
+            RowLayout::RadialEditor {
+                row_rect,
+                slices,
+                enabled,
+                show_div,
+            } => {
+                if *show_div {
+                    draw_div(*row_rect);
+                }
+                let t_brush = if *enabled {
+                    &pal.text
+                } else {
+                    &pal.disabled_text
+                };
+                for s in slices {
+                    let lr = shift_rect(s.label_rect, scroll);
+                    let pr = shift_rect(s.prev_rect, scroll);
+                    let vr = shift_rect(s.value_rect, scroll);
+                    let nr = shift_rect(s.next_rect, scroll);
+                    let br = shift_rect(s.browse_rect, scroll);
+
+                    draw_text(rt, s.pos_label, &self.desc_fmt, lr, t_brush);
+
+                    for (r, arrow, tgt) in [
+                        (pr, "‹", HitTarget::RadialPrev(s.index)),
+                        (nr, "›", HitTarget::RadialNext(s.index)),
+                    ] {
+                        let hov = *enabled && self.hover_target == Some(tgt);
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: r,
+                                radiusX: 9.0,
+                                radiusY: 9.0,
+                            },
+                            if hov {
+                                &pal.control_hover
+                            } else {
+                                &pal.control_bg
+                            },
+                        );
+                        draw_text(rt, arrow, &self.center_fmt, r, t_brush);
+                    }
+
+                    let v_rr = D2D1_ROUNDED_RECT {
+                        rect: vr,
+                        radiusX: 9.0,
+                        radiusY: 9.0,
+                    };
+                    rt.FillRoundedRectangle(&v_rr, &pal.card_bg);
+                    if s.is_custom && *enabled {
+                        rt.DrawRoundedRectangle(&v_rr, &pal.accent, 1.2, None);
+                    } else {
+                        rt.DrawRoundedRectangle(&v_rr, &pal.card_border, 1.0, None);
+                    }
+                    draw_text(rt, &s.display_label, &self.val_fmt, vr, t_brush);
+
+                    let b_hov =
+                        *enabled && self.hover_target == Some(HitTarget::RadialBrowse(s.index));
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: br,
+                            radiusX: 9.0,
+                            radiusY: 9.0,
+                        },
+                        if b_hov {
+                            &pal.control_hover
+                        } else {
+                            &pal.control_bg
+                        },
+                    );
+                    draw_text(rt, "Sfoglia", &self.val_fmt, br, t_brush);
+                }
+            }
+            RowLayout::ActionButtons {
+                row_rect,
+                buttons,
+                show_div,
+            } => {
+                if *show_div {
+                    draw_div(*row_rect);
+                }
+                for (id, br, lbl, is_danger, enabled) in buttons {
+                    let r = shift_rect(*br, scroll);
+                    let hovered = *enabled && self.hover_target == Some(HitTarget::Action(*id));
+                    let confirming = *id == ActionId::ResetAllDefaults && self.confirm_reset;
+
+                    let (bg, tb) = if !*enabled {
+                        (&pal.divider, &pal.disabled_text)
+                    } else if confirming {
+                        (&pal.danger, &pal.white)
+                    } else if *is_danger {
+                        (
+                            if hovered {
+                                &pal.danger
+                            } else {
+                                &pal.danger_soft
+                            },
+                            if hovered { &pal.white } else { &pal.text },
+                        )
+                    } else if hovered {
+                        (&pal.control_hover, &pal.text)
+                    } else {
+                        (&pal.control_bg, &pal.text)
+                    };
+
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: r,
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    };
+                    rt.FillRoundedRectangle(&rr, bg);
+                    if *is_danger && !confirming && *enabled {
+                        rt.DrawRoundedRectangle(&rr, &pal.danger, 1.0, None);
+                    }
+                    draw_text(rt, lbl, &self.center_fmt, r, tb);
+                }
+            }
+        }
+    }
+}
+
+fn shift_rect(mut r: D2D_RECT_F, scroll: f32) -> D2D_RECT_F {
+    r.top -= scroll;
+    r.bottom -= scroll;
+    r
+}
+
+unsafe fn draw_text(
+    rt: &ID2D1DCRenderTarget,
+    text: &str,
+    fmt: &IDWriteTextFormat,
+    rect: D2D_RECT_F,
+    brush: &ID2D1SolidColorBrush,
+) {
+    let w: Vec<u16> = OsStr::new(text).encode_wide().collect();
+    rt.DrawText(
+        &w,
+        fmt,
+        &rect,
+        brush,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        DWRITE_MEASURING_MODE_NATURAL,
+    );
+}
+
+unsafe fn draw_tab_icon(
+    rt: &ID2D1DCRenderTarget,
+    tab: SettingsTab,
+    cx: f32,
+    cy: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    match tab {
+        SettingsTab::Aspetto => {
+            rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: 6.5,
+                    radiusY: 6.5,
+                },
+                brush,
+                1.4,
+                None,
+            );
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: cx - 2.0,
+                        y: cy - 1.5,
+                    },
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                },
+                brush,
+            );
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: cx + 2.2,
+                        y: cy - 1.0,
+                    },
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                },
+                brush,
+            );
+        }
+        SettingsTab::Dock => {
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 7.5,
+                        top: cy - 2.0,
+                        right: cx + 7.5,
+                        bottom: cy + 5.0,
+                    },
+                    radiusX: 3.5,
+                    radiusY: 3.5,
+                },
+                brush,
+                1.4,
+                None,
+            );
+            for dx in [-3.5, 0.0, 3.5] {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: cx + dx,
+                            y: cy + 1.5,
+                        },
+                        radiusX: 1.1,
+                        radiusY: 1.1,
+                    },
+                    brush,
+                );
+            }
+        }
+        SettingsTab::Pillola => {
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 7.5,
+                        top: cy - 5.0,
+                        right: cx + 7.5,
+                        bottom: cy + 2.0,
+                    },
+                    radiusX: 3.5,
+                    radiusY: 3.5,
+                },
+                brush,
+                1.4,
+                None,
+            );
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: cx + 3.5,
+                        y: cy - 1.5,
+                    },
+                    radiusX: 1.3,
+                    radiusY: 1.3,
+                },
+                brush,
+            );
+        }
+        SettingsTab::Start => {
+            for (dx, dy) in [(-4.8, -4.8), (1.0, -4.8), (-4.8, 1.0), (1.0, 1.0)] {
+                rt.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx + dx,
+                            top: cy + dy,
+                            right: cx + dx + 4.2,
+                            bottom: cy + dy + 4.2,
+                        },
+                        radiusX: 1.0,
+                        radiusY: 1.0,
+                    },
+                    brush,
+                    1.3,
+                    None,
+                );
+            }
+        }
+        SettingsTab::Musica => {
+            rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx - 2.0,
+                    y: cy + 4.0,
+                },
+                D2D_POINT_2F {
+                    x: cx - 2.0,
+                    y: cy - 5.0,
+                },
+                brush,
+                1.4,
+                None,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx - 2.0,
+                    y: cy - 5.0,
+                },
+                D2D_POINT_2F {
+                    x: cx + 4.5,
+                    y: cy - 6.5,
+                },
+                brush,
+                1.4,
+                None,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx + 4.5,
+                    y: cy - 6.5,
+                },
+                D2D_POINT_2F {
+                    x: cx + 4.5,
+                    y: cy + 2.5,
+                },
+                brush,
+                1.4,
+                None,
+            );
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: cx - 4.0,
+                        y: cy + 4.0,
+                    },
+                    radiusX: 2.2,
+                    radiusY: 1.8,
+                },
+                brush,
+            );
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: cx + 2.5,
+                        y: cy + 2.5,
+                    },
+                    radiusX: 2.2,
+                    radiusY: 1.8,
+                },
+                brush,
+            );
+        }
+        SettingsTab::Effetti => {
+            rt.DrawLine(
+                D2D_POINT_2F { x: cx, y: cy - 6.5 },
+                D2D_POINT_2F { x: cx, y: cy + 6.5 },
+                brush,
+                1.4,
+                None,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F { x: cx - 6.5, y: cy },
+                D2D_POINT_2F { x: cx + 6.5, y: cy },
+                brush,
+                1.4,
+                None,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx - 4.0,
+                    y: cy - 4.0,
+                },
+                D2D_POINT_2F {
+                    x: cx + 4.0,
+                    y: cy + 4.0,
+                },
+                brush,
+                1.2,
+                None,
+            );
+            rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx + 4.0,
+                    y: cy - 4.0,
+                },
+                D2D_POINT_2F {
+                    x: cx - 4.0,
+                    y: cy + 4.0,
+                },
+                brush,
+                1.2,
+                None,
+            );
+        }
+        SettingsTab::Strumenti => {
+            rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: 6.2,
+                    radiusY: 6.2,
+                },
+                brush,
+                1.4,
+                None,
+            );
+            rt.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                },
+                brush,
+                1.4,
+                None,
+            );
+        }
+        SettingsTab::Sistema => {
+            for dy in [-4.0, 0.0, 4.0] {
+                rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: cx - 6.5,
+                        y: cy + dy,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + 6.5,
+                        y: cy + dy,
+                    },
+                    brush,
+                    1.4,
+                    None,
+                );
+            }
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: cx - 2.0,
+                        y: cy - 4.0,
+                    },
+                    radiusX: 1.8,
+                    radiusY: 1.8,
+                },
+                brush,
+            );
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: cx + 2.5,
+                        y: cy,
+                    },
+                    radiusX: 1.8,
+                    radiusY: 1.8,
+                },
+                brush,
+            );
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: cx - 1.0,
+                        y: cy + 4.0,
+                    },
+                    radiusX: 1.8,
+                    radiusY: 1.8,
+                },
+                brush,
+            );
+        }
     }
 }

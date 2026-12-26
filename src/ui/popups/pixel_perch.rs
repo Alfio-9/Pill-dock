@@ -2,12 +2,14 @@ use crate::core::config::{
     AccentColor, BackgroundStyle, ClockFormat, PerchHeaderLayout, TopIslandConfig,
     TopIslandPosition,
 };
+use crate::core::icons::IconCache;
 use crate::core::layered::{trim_working_set, LayeredSurface};
 use crate::core::win_utils::BusyGuard;
 use crate::system::lyrics::LyricsSnapshot;
 use crate::system::media::MediaState;
 use crate::system::sys_monitor::WeatherData;
-use crate::system::windows_tracker::is_game_active;
+use crate::system::tray_apps::{list_running_tray_apps, terminate_process_by_pid, BgTrayApp};
+use crate::system::windows_tracker::{is_game_active, launch_app};
 use crate::ui::popups::control_center::{
     read_battery_status, TOP_CMD_MEDIA_NEXT, TOP_CMD_MEDIA_PLAY_PAUSE, TOP_CMD_MEDIA_PREV,
     TOP_CMD_OPEN_SETTINGS, TOP_CMD_TOGGLE_CALENDAR, TOP_CMD_TOGGLE_CC, TOP_CMD_TOGGLE_NOTE,
@@ -15,6 +17,7 @@ use crate::ui::popups::control_center::{
     WM_TOP_ISLAND_CMD,
 };
 use crate::ui::popups::timer_popup::TimerSnapshot;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::AtomicBool;
@@ -69,7 +72,9 @@ enum PerchHit {
     MediaPrev,
     MediaPlayPause,
     MediaNext,
-    Action(usize), // 0=CC, 1=Cal, 2=Weather, 3=Timer, 4=Note, 5=Settings
+    Action(usize), // 0=CC, 1=Cal, 2=Weather, 3=Timer, 4=Note, 5=BgApps, 6=Settings
+    BgApp(usize),
+    BgAppClose(usize),
 }
 
 struct PerchBanner {
@@ -93,6 +98,11 @@ pub struct PixelPerchNotch {
     right_fmt: IDWriteTextFormat,
     surface: Option<LayeredSurface>,
     art_bitmap: Option<(String, ID2D1Bitmap)>,
+    icon_cache: IconCache,
+    icon_bitmaps: HashMap<String, ID2D1Bitmap>,
+    bg_apps: Vec<BgTrayApp>,
+    apps_expanded: bool,
+    apps_drop_t: f32,
 
     visible: bool,
     tracking_mouse: bool,
@@ -193,6 +203,11 @@ impl PixelPerchNotch {
             right_fmt,
             surface: None,
             art_bitmap: None,
+            icon_cache: IconCache::new(),
+            icon_bitmaps: HashMap::new(),
+            bg_apps: Vec::new(),
+            apps_expanded: false,
+            apps_drop_t: 0.0,
             visible: false,
             tracking_mouse: false,
             hovered: None,
@@ -296,6 +311,7 @@ impl PixelPerchNotch {
             self.popup_open = open;
             if open {
                 self.target_expanded = false;
+                self.apps_expanded = false;
                 self.ensure_anim_timer();
             }
         }
@@ -468,6 +484,7 @@ impl PixelPerchNotch {
                     .unwrap_or(999);
                 if elapsed > 260 {
                     self.target_expanded = false;
+                    self.apps_expanded = false;
                     self.hovered = None;
                     self.ensure_anim_timer();
                 }
@@ -486,6 +503,8 @@ impl PixelPerchNotch {
     pub fn force_hide(&mut self) {
         self.target_hidden = true;
         self.target_expanded = false;
+        self.apps_expanded = false;
+        self.apps_drop_t = 0.0;
         self.expand_t = 0.0;
         self.expand_vel = 0.0;
         self.hide_progress = 1.0;
@@ -497,6 +516,8 @@ impl PixelPerchNotch {
             self.visible = false;
             self.surface = None;
             self.art_bitmap = None;
+            self.bg_apps.clear();
+            self.icon_bitmaps.clear();
             trim_working_set();
         }
     }
@@ -576,6 +597,25 @@ impl PixelPerchNotch {
             self.expand_vel = 0.0;
         }
 
+        // 2b. Background apps drawer smooth expand/collapse
+        let target_drop = if self.apps_expanded && self.target_expanded && !self.target_hidden {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let dd = target_drop - self.apps_drop_t;
+        if dd.abs() > 0.006 {
+            self.apps_drop_t = (self.apps_drop_t + dd * 0.28).clamp(0.0, 1.0);
+            active = true;
+        } else if (self.apps_drop_t - target_drop).abs() > 0.0 {
+            self.apps_drop_t = target_drop;
+            if !self.apps_expanded {
+                self.bg_apps.clear();
+                self.icon_bitmaps.clear();
+                trim_working_set();
+            }
+        }
+
         // 3. Lyric fade-in
         if self.lyric_anim < 1.0 {
             self.lyric_anim = (self.lyric_anim + 0.11).min(1.0);
@@ -601,7 +641,60 @@ impl PixelPerchNotch {
         }
     }
 
-    fn hit_rects(&self) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, [D2D_RECT_F; 6]) {
+    fn drawer_height(&self) -> f32 {
+        if self.apps_drop_t <= 0.01 {
+            return 0.0;
+        }
+        let rows = if self.bg_apps.is_empty() {
+            1
+        } else {
+            self.bg_apps.len().min(8).div_ceil(2)
+        };
+        (rows as f32 * 34.0 + 12.0) * self.apps_drop_t
+    }
+
+    fn base_expanded_h(&self) -> f32 {
+        match (self.media.is_some(), self.show_quick_bar) {
+            (true, true) => EXPANDED_H,
+            (true, false) => 102.0,
+            (false, true) => 86.0,
+            (false, false) => 42.0,
+        }
+    }
+
+    fn bg_app_rects(&self) -> Vec<(D2D_RECT_F, D2D_RECT_F)> {
+        if self.apps_drop_t < 0.5 || self.bg_apps.is_empty() {
+            return Vec::new();
+        }
+        let ox = SHADOW_PAD as f32;
+        let top0 = self.base_expanded_h() + 2.0;
+        let pad_x = 14.0;
+        let gap_x = 8.0;
+        let col_w = (self.cur_w - pad_x * 2.0 - gap_x) * 0.5;
+        let mut out = Vec::new();
+        for (i, _) in self.bg_apps.iter().take(8).enumerate() {
+            let col = (i % 2) as f32;
+            let row = (i / 2) as f32;
+            let x = ox + pad_x + col * (col_w + gap_x);
+            let y = top0 + row * 34.0;
+            let card = D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + col_w,
+                bottom: y + 28.0,
+            };
+            let close = D2D_RECT_F {
+                left: card.right - 24.0,
+                top: card.top + 4.0,
+                right: card.right - 4.0,
+                bottom: card.bottom - 4.0,
+            };
+            out.push((card, close));
+        }
+        out
+    }
+
+    fn hit_rects(&self) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, [D2D_RECT_F; 7]) {
         let ox = SHADOW_PAD as f32;
         let oy = 0.0_f32;
         let w = self.cur_w;
@@ -645,14 +738,13 @@ impl PixelPerchNotch {
             bottom: btn_cy + 15.0,
         };
 
-        // 6 quick action pills: sit cleanly right below header when no media is playing,
-        // or below the media row when music is active.
+        // 7 quick action pills (including `App` drawer for background apps)
         let actions_y = if self.media.is_some() { 100.0 } else { 42.0 };
         let pad_x = 14.0;
-        let gap = 6.0;
-        let avail = w - pad_x * 2.0 - gap * 5.0;
-        let aw = avail / 6.0;
-        let mut actions = [D2D_RECT_F::default(); 6];
+        let gap = 5.0;
+        let avail = w - pad_x * 2.0 - gap * 6.0;
+        let aw = avail / 7.0;
+        let mut actions = [D2D_RECT_F::default(); 7];
         for (i, slot) in actions.iter_mut().enumerate() {
             let x = ox + pad_x + (i as f32) * (aw + gap);
             *slot = D2D_RECT_F {
@@ -702,6 +794,14 @@ impl PixelPerchNotch {
                 if in_r(*r) {
                     return Some(PerchHit::Action(i));
                 }
+            }
+        }
+        for (i, (card_r, close_r)) in self.bg_app_rects().into_iter().enumerate() {
+            if in_r(close_r) {
+                return Some(PerchHit::BgAppClose(i));
+            }
+            if in_r(card_r) {
+                return Some(PerchHit::BgApp(i));
             }
         }
         None
@@ -777,16 +877,62 @@ impl PixelPerchNotch {
                 }
                 PerchHit::Action(4) => {
                     self.target_expanded = false;
+                    self.apps_expanded = false;
                     self.send_cmd(TOP_CMD_TOGGLE_NOTE);
                 }
                 PerchHit::Action(5) => {
+                    self.apps_expanded = !self.apps_expanded;
+                    if self.apps_expanded {
+                        self.bg_apps = list_running_tray_apps();
+                    }
+                    self.last_hover_at = Some(Instant::now());
+                    self.ensure_anim_timer();
+                    self.render();
+                    return;
+                }
+                PerchHit::Action(6) => {
                     self.target_expanded = false;
+                    self.apps_expanded = false;
                     self.send_cmd(TOP_CMD_OPEN_SETTINGS);
+                }
+                PerchHit::BgApp(idx) => {
+                    if let Some(app) = self.bg_apps.get(idx) {
+                        launch_app(&app.exe_path, "");
+                    }
+                    self.target_expanded = false;
+                    self.apps_expanded = false;
+                }
+                PerchHit::BgAppClose(idx) => {
+                    if let Some(app) = self.bg_apps.get(idx) {
+                        terminate_process_by_pid(app.pid);
+                        self.bg_apps.remove(idx);
+                        if self.bg_apps.is_empty() {
+                            self.apps_expanded = false;
+                        }
+                        self.render();
+                    }
+                    return;
                 }
                 PerchHit::Action(_) => {}
             }
             self.ensure_anim_timer();
         }
+    }
+
+    fn on_right_up(&mut self, x: i32, y: i32) {
+        if let Some(PerchHit::BgApp(idx) | PerchHit::BgAppClose(idx)) = self.hit_test(x, y) {
+            if let Some(app) = self.bg_apps.get(idx) {
+                terminate_process_by_pid(app.pid);
+                self.bg_apps.remove(idx);
+                if self.bg_apps.is_empty() {
+                    self.apps_expanded = false;
+                }
+                self.ensure_anim_timer();
+                self.render();
+                return;
+            }
+        }
+        self.send_cmd(TOP_CMD_OPEN_SETTINGS);
     }
 
     fn on_mouse_wheel(&self, delta: i16) {
@@ -803,12 +949,7 @@ impl PixelPerchNotch {
         }
         let t = self.expand_t.clamp(0.0, 1.0);
         let cw = self.compact_width();
-        let exp_h = match (self.media.is_some(), self.show_quick_bar) {
-            (true, true) => EXPANDED_H,
-            (true, false) => 102.0,
-            (false, true) => 86.0,
-            (false, false) => 42.0,
-        };
+        let exp_h = self.base_expanded_h() + self.drawer_height();
         self.cur_w = cw + (EXPANDED_W - cw) * t;
         self.cur_h = COMPACT_H + (exp_h - COMPACT_H) * t;
 
@@ -1462,7 +1603,7 @@ impl PixelPerchNotch {
                     }
                 }
 
-                // Row 3: 6 Quick Action Pills (optional)
+                // Row 3: 7 Quick Action Pills (optional)
                 if self.show_quick_bar {
                     let labels = [
                         if self.muted { "Muto" } else { "Controlli" },
@@ -1470,14 +1611,23 @@ impl PixelPerchNotch {
                         "Meteo",
                         "Timer",
                         "Note",
+                        if self.apps_expanded { "App ▴" } else { "App ▾" },
                         "Opzioni",
                     ];
                     for (i, (r, lbl)) in actions.iter().zip(labels.iter()).enumerate() {
                         let is_hov = self.hovered == Some(PerchHit::Action(i));
-                        if let Ok(bg) = if is_hov { &pill_hov } else { &pill_bg } {
+                        let is_active_apps = i == 5 && self.apps_expanded;
+                        let bg = if is_active_apps {
+                            accent_b.as_ref().ok()
+                        } else if is_hov {
+                            pill_hov.as_ref().ok()
+                        } else {
+                            pill_bg.as_ref().ok()
+                        };
+                        if let Some(b) = bg {
                             rt.FillRoundedRectangle(
                                 &D2D1_ROUNDED_RECT { rect: *r, radiusX: 10.0, radiusY: 10.0 },
-                                bg,
+                                b,
                             );
                         }
                         if let Ok(wb) = &white_b {
@@ -1490,6 +1640,130 @@ impl PixelPerchNotch {
                                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                                 DWRITE_MEASURING_MODE_NATURAL,
                             );
+                        }
+                    }
+                }
+
+                // Row 4: Expandable Background Apps Drawer (2-column grid with icons + `×` close)
+                if self.apps_drop_t > 0.35 {
+                    let da = ((self.apps_drop_t - 0.35) / 0.65).clamp(0.0, 1.0) * ea;
+                    if self.bg_apps.is_empty() {
+                        if let Ok(mb) = &muted_b {
+                            let msg = "Nessuna app in background rilevata";
+                            let mw: Vec<u16> = OsStr::new(msg).encode_wide().collect();
+                            let top0 = self.base_expanded_h() + 4.0;
+                            rt.DrawText(
+                                &mw,
+                                &self.small_fmt,
+                                &D2D_RECT_F {
+                                    left: ox + 16.0,
+                                    top: top0,
+                                    right: ox + pw - 16.0,
+                                    bottom: top0 + 26.0,
+                                },
+                                mb,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                        }
+                    } else {
+                        let app_rects = self.bg_app_rects();
+                        let apps_snapshot: Vec<(String, String)> = self
+                            .bg_apps
+                            .iter()
+                            .take(app_rects.len())
+                            .map(|a| (a.exe_path.clone(), a.name.clone()))
+                            .collect();
+                        for (i, ((exe, name), (card_r, close_r))) in
+                            apps_snapshot.iter().zip(app_rects.iter()).enumerate()
+                        {
+                            let row_hov = matches!(
+                                self.hovered,
+                                Some(PerchHit::BgApp(k)) | Some(PerchHit::BgAppClose(k)) if k == i
+                            );
+                            let close_hov = self.hovered == Some(PerchHit::BgAppClose(i));
+                            if let Ok(bg) = if row_hov { &pill_hov } else { &pill_bg } {
+                                rt.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT { rect: *card_r, radiusX: 9.0, radiusY: 9.0 },
+                                    bg,
+                                );
+                            }
+                            // Upload icon bitmap once per exe_path
+                            if !self.icon_bitmaps.contains_key(exe) {
+                                if let Some(icon) = self.icon_cache.get_or_load(exe, exe, None) {
+                                    let props = D2D1_BITMAP_PROPERTIES {
+                                        pixelFormat: D2D1_PIXEL_FORMAT {
+                                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                                        },
+                                        dpiX: 96.0,
+                                        dpiY: 96.0,
+                                    };
+                                    if let Ok(bmp) = rt.CreateBitmap(
+                                        D2D_SIZE_U { width: icon.width, height: icon.height },
+                                        Some(icon.bgra.as_ptr() as *const std::ffi::c_void),
+                                        icon.width * 4,
+                                        &props,
+                                    ) {
+                                        self.icon_bitmaps.insert(exe.clone(), bmp);
+                                    }
+                                }
+                            }
+                            if let Some(bmp) = self.icon_bitmaps.get(exe) {
+                                let ir = D2D_RECT_F {
+                                    left: card_r.left + 7.0,
+                                    top: card_r.top + 5.0,
+                                    right: card_r.left + 25.0,
+                                    bottom: card_r.top + 23.0,
+                                };
+                                rt.DrawBitmap(
+                                    bmp,
+                                    Some(&ir),
+                                    da,
+                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                );
+                            }
+                            if let Ok(wb) = &white_b {
+                                let nw: Vec<u16> = OsStr::new(name).encode_wide().collect();
+                                rt.DrawText(
+                                    &nw,
+                                    &self.sub_fmt,
+                                    &D2D_RECT_F {
+                                        left: card_r.left + 30.0,
+                                        top: card_r.top,
+                                        right: close_r.left - 2.0,
+                                        bottom: card_r.bottom,
+                                    },
+                                    wb,
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                    DWRITE_MEASURING_MODE_NATURAL,
+                                );
+                            }
+                            if row_hov {
+                                if close_hov {
+                                    if let Ok(rb) = rt.CreateSolidColorBrush(
+                                        &D2D1_COLOR_F { r: 0.90, g: 0.28, b: 0.30, a: 0.85 * da },
+                                        None,
+                                    ) {
+                                        rt.FillRoundedRectangle(
+                                            &D2D1_ROUNDED_RECT { rect: *close_r, radiusX: 6.0, radiusY: 6.0 },
+                                            &rb,
+                                        );
+                                    }
+                                }
+                                if let Ok(wb) = &white_b {
+                                    let xw: Vec<u16> = OsStr::new("×").encode_wide().collect();
+                                    rt.DrawText(
+                                        &xw,
+                                        &self.small_fmt,
+                                        close_r,
+                                        wb,
+                                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                        DWRITE_MEASURING_MODE_NATURAL,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -1587,7 +1861,9 @@ unsafe extern "system" fn perch_wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            perch.send_cmd(TOP_CMD_OPEN_SETTINGS);
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            perch.on_right_up(x, y);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
