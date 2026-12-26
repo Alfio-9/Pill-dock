@@ -35,6 +35,7 @@ use crate::start_menu::{open_native_windows_start, StartMenuWindow, WM_TOGGLE_ST
 use crate::taskbar::TaskbarGuard;
 use crate::tooltip::TooltipWindow;
 use crate::top_island::TopIslandWindow;
+use crate::touchpad::{register_touchpad_raw_input, TouchpadEvent, TouchpadGestureTracker};
 use crate::tray::{
     TrayIcon, CMD_TRAY_ALWAYS_HIDE, CMD_TRAY_ALWAYS_VISIBLE, CMD_TRAY_EXIT, CMD_TRAY_OPEN_CONFIG,
     CMD_TRAY_RELOAD, CMD_TRAY_SETTINGS, CMD_TRAY_SMART, CMD_TRAY_TOGGLE_MAGNIFICATION,
@@ -85,8 +86,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, ReleaseCapture, SendInput, SetCapture, TrackMouseEvent,
     UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT,
     MOD_CONTROL, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_CONTROL, VK_DOWN,
-    VK_ESCAPE, VK_LEFT, VK_LMENU, VK_LWIN, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_SPACE,
-    VK_TAB, VK_UP,
+    VK_ESCAPE, VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, IShellLinkW, ShellLink, HDROP,
@@ -101,7 +102,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_HAND, KBDLLHOOKSTRUCT, MF_SEPARATOR, MF_STRING, MSLLHOOKSTRUCT, OBJID_WINDOW,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
     WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DESTROY,
-    WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_DROPFILES, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN,
     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -211,6 +213,7 @@ pub struct DockApp {
     window_border: Option<WindowBorder>,
     focus_dimmer: Option<FocusDimmer>,
     alt_tab: Option<Box<AltTabWindow>>,
+    touchpad: TouchpadGestureTracker,
     wallpaper_watcher: WallpaperAccentWatcher,
     notif_watcher: WinNotificationWatcher,
     win_event_hooks: Vec<HWINEVENTHOOK>,
@@ -349,6 +352,7 @@ impl DockApp {
             window_border: None,
             focus_dimmer: None,
             alt_tab: None,
+            touchpad: TouchpadGestureTracker::new(),
             wallpaper_watcher: WallpaperAccentWatcher::new(),
             notif_watcher: WinNotificationWatcher::new(),
             win_event_hooks: Vec::new(),
@@ -429,6 +433,7 @@ impl DockApp {
             )?;
             app.hwnd = hwnd;
             DragAcceptFiles(hwnd, true);
+            register_touchpad_raw_input(hwnd);
             app.music_card = MusicCardWindow::new(
                 hinstance,
                 hwnd,
@@ -3041,6 +3046,74 @@ fn get_xy_lparam(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
+/// Sends a `Win + <vk>` shortcut (used for 3-finger swipe up = Task View, down = Show Desktop).
+fn send_win_combo(vk: u16) {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_LWIN,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_LWIN,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Dismisses the native Windows 11 Alt+Tab XAML overlay if the Precision Touchpad driver
+/// opened it simultaneously while PillDock Glass is taking over.
+fn dismiss_native_alt_tab() {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible, ShowWindow, SW_HIDE};
+    unsafe {
+        let targets = [
+            (w!("XamlExplorerHostIslandWindow"), w!("Cambio attività")),
+            (w!("XamlExplorerHostIslandWindow"), w!("Task Switching")),
+            (w!("MultitaskingViewFrame"), w!("Cambio attività")),
+            (w!("MultitaskingViewFrame"), w!("Task Switching")),
+        ];
+        for (cls, title) in targets {
+            if let Ok(h) = FindWindowW(cls, title) {
+                if !h.0.is_null() && IsWindowVisible(h).as_bool() {
+                    let _ = ShowWindow(h, SW_HIDE);
+                }
+            }
+        }
+    }
+}
+
 impl DockApp {
     fn sync_hook_flags(&self) {
         HOOK_RADIAL_ENABLED.store(self.config.radial_menu.enabled, Ordering::Relaxed);
@@ -3147,64 +3220,65 @@ unsafe extern "system" fn win_key_hook(
         let dock_hwnd = HWND(dock_hwnd_raw as *mut std::ffi::c_void);
         let kbd = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let injected = (kbd.flags.0 & 0x10) != 0;
-        if !injected {
-            let msg = wparam.0 as u32;
-            let vk = kbd.vkCode as u16;
+        let msg = wparam.0 as u32;
+        let vk = kbd.vkCode as u16;
 
-            // 1. Alt+Tab Glass Switcher interception (skipped in fullscreen games)
-            if HOOK_ALT_TAB_ENABLED.load(Ordering::Relaxed)
-                && !HOOK_GAME_ACTIVE.load(Ordering::Relaxed)
-            {
-                let alt_down = (kbd.flags.0 & 0x20) != 0; // LLKHF_ALTDOWN
-                let is_open = ALT_TAB_OPEN.load(Ordering::Acquire);
+        // 1. Alt+Tab Glass Switcher interception (also captures injected Alt+Tab from
+        //    Windows 11 Precision Touchpad 3-finger horizontal swipes; skipped in games)
+        if HOOK_ALT_TAB_ENABLED.load(Ordering::Relaxed)
+            && !HOOK_GAME_ACTIVE.load(Ordering::Relaxed)
+        {
+            let alt_down = (kbd.flags.0 & 0x20) != 0
+                || (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+            let is_open = ALT_TAB_OPEN.load(Ordering::Acquire);
 
-                if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && vk == VK_TAB.0 && alt_down {
-                    let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                    ALT_TAB_OPEN.store(true, Ordering::Release);
-                    let _ = PostMessageW(
-                        dock_hwnd,
-                        WM_ALT_TAB_STEP,
-                        WPARAM(if shift { 1 } else { 0 }),
-                        LPARAM(0),
-                    );
+            if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && vk == VK_TAB.0 && alt_down {
+                let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                ALT_TAB_OPEN.store(true, Ordering::Release);
+                let _ = PostMessageW(
+                    dock_hwnd,
+                    WM_ALT_TAB_STEP,
+                    WPARAM(if shift { 1 } else { 0 }),
+                    LPARAM(0),
+                );
+                return LRESULT(1);
+            }
+
+            if is_open {
+                if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && vk == VK_TAB.0 {
+                    // Swallow orphan Tab release while switcher is open
                     return LRESULT(1);
-                }
-
-                if is_open {
-                    if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && vk == VK_TAB.0 {
-                        // Swallow orphan Tab release while switcher is open
+                } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
+                    && (vk == VK_LMENU.0 || vk == VK_RMENU.0 || vk == VK_MENU.0)
+                {
+                    ALT_TAB_OPEN.store(false, Ordering::Release);
+                    let _ = PostMessageW(dock_hwnd, WM_ALT_TAB_COMMIT, WPARAM(0), LPARAM(0));
+                } else if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && vk == VK_ESCAPE.0 {
+                    ALT_TAB_OPEN.store(false, Ordering::Release);
+                    let _ = PostMessageW(dock_hwnd, WM_ALT_TAB_CANCEL, WPARAM(0), LPARAM(0));
+                    return LRESULT(1);
+                } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                    let dir = if vk == VK_LEFT.0 {
+                        Some(1usize)
+                    } else if vk == VK_RIGHT.0 {
+                        Some(2usize)
+                    } else if vk == VK_UP.0 {
+                        Some(3usize)
+                    } else if vk == VK_DOWN.0 {
+                        Some(4usize)
+                    } else {
+                        None
+                    };
+                    if let Some(d) = dir {
+                        let _ = PostMessageW(dock_hwnd, WM_ALT_TAB_DIR, WPARAM(d), LPARAM(0));
                         return LRESULT(1);
-                    } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
-                        && (vk == VK_LMENU.0 || vk == VK_RMENU.0)
-                    {
-                        ALT_TAB_OPEN.store(false, Ordering::Release);
-                        let _ = PostMessageW(dock_hwnd, WM_ALT_TAB_COMMIT, WPARAM(0), LPARAM(0));
-                    } else if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && vk == VK_ESCAPE.0 {
-                        ALT_TAB_OPEN.store(false, Ordering::Release);
-                        let _ = PostMessageW(dock_hwnd, WM_ALT_TAB_CANCEL, WPARAM(0), LPARAM(0));
-                        return LRESULT(1);
-                    } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-                        let dir = if vk == VK_LEFT.0 {
-                            Some(1usize)
-                        } else if vk == VK_RIGHT.0 {
-                            Some(2usize)
-                        } else if vk == VK_UP.0 {
-                            Some(3usize)
-                        } else if vk == VK_DOWN.0 {
-                            Some(4usize)
-                        } else {
-                            None
-                        };
-                        if let Some(d) = dir {
-                            let _ = PostMessageW(dock_hwnd, WM_ALT_TAB_DIR, WPARAM(d), LPARAM(0));
-                            return LRESULT(1);
-                        }
                     }
                 }
             }
+        }
 
-            // 2. Windows key interception for PillStart
-            if HOOK_INTERCEPT_WIN.load(Ordering::Relaxed) {
+        // 2. Windows key interception for PillStart (physical key presses only)
+        if !injected && HOOK_INTERCEPT_WIN.load(Ordering::Relaxed) {
                 let is_win = vk == VK_LWIN.0 || vk == VK_RWIN.0;
                 if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                     if is_win {
@@ -3247,7 +3321,6 @@ unsafe extern "system" fn win_key_hook(
                 }
             }
         }
-    }
     CallNextHookEx(None, code, wparam, lparam)
 }
 
@@ -3352,6 +3425,9 @@ unsafe extern "system" fn dock_wnd_proc(
                     HOOK_GAME_ACTIVE.store(game_on, Ordering::Relaxed);
                     if let Some(at) = &mut app.alt_tab {
                         at.poll_alt_released();
+                        if matches!(app.touchpad.poll_timeout(), Some(TouchpadEvent::Commit)) {
+                            at.commit();
+                        }
                     }
                     // Poll native Windows toast notifications for the Top Island
                     if let Some(notif) = app.notif_watcher.poll(
@@ -4023,6 +4099,40 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_INPUT => {
+            let enabled = app.config.alt_tab.enabled
+                && !HOOK_GAME_ACTIVE.load(Ordering::Relaxed);
+            if let Some(ev) = app.touchpad.on_wm_input(lparam, enabled) {
+                match ev {
+                    TouchpadEvent::Step { reverse } => {
+                        dismiss_native_alt_tab();
+                        app.monitor_rect = primary_monitor_rect();
+                        let ignore = app.ignore_hwnds();
+                        let accent = app.config.appearance.effective_accent();
+                        let cfg = app.config.alt_tab.clone();
+                        let mon = app.monitor_rect;
+                        if let Some(at) = &mut app.alt_tab {
+                            at.set_touchpad_mode(true);
+                            at.step(reverse, &cfg, accent, &ignore, mon);
+                        }
+                    }
+                    TouchpadEvent::Commit => {
+                        if let Some(at) = &mut app.alt_tab {
+                            at.commit();
+                        }
+                    }
+                    TouchpadEvent::SwipeUp => {
+                        // 3-finger swipe up -> Windows Task View (Win + Tab)
+                        send_win_combo(VK_TAB.0);
+                    }
+                    TouchpadEvent::SwipeDown => {
+                        // 3-finger swipe down -> Show/Restore Desktop (Win + D)
+                        send_win_combo(b'D' as u16);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_ALT_TAB_STEP => {
             let reverse = wparam.0 != 0;
             app.monitor_rect = primary_monitor_rect();
@@ -4031,6 +4141,7 @@ unsafe extern "system" fn dock_wnd_proc(
             let cfg = app.config.alt_tab.clone();
             let mon = app.monitor_rect;
             if let Some(at) = &mut app.alt_tab {
+                at.set_touchpad_mode(false);
                 at.step(reverse, &cfg, accent, &ignore, mon);
             }
             LRESULT(0)

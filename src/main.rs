@@ -25,6 +25,7 @@ mod taskbar;
 mod timer_popup;
 mod tooltip;
 mod top_island;
+mod touchpad;
 mod tray;
 mod tray_apps;
 mod wallpaper_accent;

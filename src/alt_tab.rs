@@ -32,15 +32,17 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, IsIconic, KillTimer, LoadCursorW,
-    PostMessageW, RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST,
-    IDC_HAND, LWA_COLORKEY, SC_CLOSE, SWP_NOACTIVATE, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
-    WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT,
-    WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowThreadProcessId, IsIconic, KillTimer, LoadCursorW, PostMessageW, RegisterClassW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SwitchToThisWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOP, HWND_TOPMOST,
+    IDC_HAND, LWA_COLORKEY, SC_CLOSE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// Magic chroma-key color (`RGB(1, 1, 1)`) made 100% transparent by `LWA_COLORKEY`
@@ -115,6 +117,7 @@ pub struct AltTabWindow {
     width: i32,
     height: i32,
     visible: bool,
+    opened_by_touchpad: bool,
 
     accent: AccentColor,
     bg_style: BackgroundStyle,
@@ -199,6 +202,7 @@ impl AltTabWindow {
             width: 960,
             height: 400,
             visible: false,
+            opened_by_touchpad: false,
             accent: AccentColor::Ice,
             bg_style: BackgroundStyle::Obsidian,
             bg_style_end: None,
@@ -271,11 +275,19 @@ impl AltTabWindow {
         self.visible
     }
 
-    /// Failsafe polled periodically: if the switcher is visible but Alt is no longer held,
-    /// commits the selection so the switcher can never get stuck open.
+    pub fn set_touchpad_mode(&mut self, from_touchpad: bool) {
+        self.opened_by_touchpad = from_touchpad;
+    }
+
+    /// Failsafe polled periodically: if the switcher is visible via keyboard Alt+Tab
+    /// and Alt is no longer held, commits the selection so the switcher can never get stuck open.
     pub fn poll_alt_released(&mut self) {
         if !self.visible {
             ALT_TAB_OPEN.store(false, Ordering::Release);
+            self.opened_by_touchpad = false;
+            return;
+        }
+        if self.opened_by_touchpad {
             return;
         }
         let alt_down = unsafe { (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
@@ -304,6 +316,14 @@ impl AltTabWindow {
 
         if !self.visible {
             let mut running = enumerate_running_windows(ignore_hwnds);
+            // Always place the currently focused window at index 0 so Alt+Tab (index 1)
+            // reliably selects the OTHER window even when topmost/fullscreen windows reorder Z-order.
+            if let Some(fg_idx) = running.iter().position(|w| w.is_focused) {
+                if fg_idx > 0 {
+                    let fg_win = running.remove(fg_idx);
+                    running.insert(0, fg_win);
+                }
+            }
             running.truncate(MAX_CARDS);
             if running.is_empty() {
                 return;
@@ -439,6 +459,7 @@ impl AltTabWindow {
         self.bitmap_cache.clear();
         self.hovered_card = None;
         self.hovered_close = None;
+        self.opened_by_touchpad = false;
         ALT_TAB_OPEN.store(false, Ordering::Release);
         if self.visible {
             unsafe {
@@ -1341,10 +1362,43 @@ fn make_close_rect(rect: RECT) -> D2D_RECT_F {
 
 fn activate_window(hwnd: HWND) {
     unsafe {
+        let fg = GetForegroundWindow();
+        let our_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let target_tid = GetWindowThreadProcessId(hwnd, None);
+
+        let attached_fg = fg_tid != 0 && fg_tid != our_tid
+            && AttachThreadInput(our_tid, fg_tid, true).as_bool();
+        let attached_target = target_tid != 0 && target_tid != our_tid && target_tid != fg_tid
+            && AttachThreadInput(our_tid, target_tid, true).as_bool();
+
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
         let _ = SetForegroundWindow(hwnd);
+        // Official Windows Alt+Tab API: reliably raises fullscreen/maximized targets above normal windows
+        SwitchToThisWindow(hwnd, true);
+
+        if attached_target {
+            let _ = AttachThreadInput(our_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(our_tid, fg_tid, false);
+        }
     }
 }
 
