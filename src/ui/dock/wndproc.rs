@@ -116,12 +116,25 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                             &notif,
                             app.config.top_island.notif_show_body,
                         );
-                        if let Some(ti) = &mut app.top_island {
-                            ti.show_notification(
-                                banner,
-                                app.config.top_island.notif_duration_ms,
-                                accent,
-                            );
+                        match app.config.top_island.notch_style {
+                            NotchStyle::Classic => {
+                                if let Some(ti) = &mut app.top_island {
+                                    ti.show_notification(
+                                        banner,
+                                        app.config.top_island.notif_duration_ms,
+                                        accent,
+                                    );
+                                }
+                            }
+                            NotchStyle::PixelPerch => {
+                                if let Some(pp) = &mut app.pixel_perch {
+                                    pp.show_notification(
+                                        banner,
+                                        app.config.top_island.notif_duration_ms,
+                                        accent,
+                                    );
+                                }
+                            }
                         }
                     }
                     let mut muted = false;
@@ -165,6 +178,28 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                             app.ensure_anim_timer();
                         }
                     }
+                    // Poll Google Calendar (prefer two-way OAuth API v3 when connected, fallback to .ics)
+                    let api_status = app.gcal_api.status();
+                    if app.gcal_api.is_connected() {
+                        app.gcal_api.poll();
+                    } else {
+                        app.gcal.poll(&app.config.top_island.google_calendar_ics_url);
+                    }
+                    if let Some(cal) = &mut app.calendar {
+                        if cal.is_visible() {
+                            let evs = if app.gcal_api.is_connected() {
+                                app.gcal_api.snapshot()
+                            } else {
+                                app.gcal.snapshot()
+                            };
+                            cal.update_events(
+                                evs,
+                                !app.config.top_island.google_calendar_ics_url.trim().is_empty(),
+                                api_status,
+                            );
+                        }
+                    }
+
                     // Resolve Live Lyrics using smoothly interpolated SMTC playback position
                     let want_top_lyrics = app.config.top_island.show_live_lyrics;
                     let want_card_lyrics = app.config.appearance.music_card_lyrics;
@@ -181,29 +216,73 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                     if let Some(mc) = &mut app.music_card {
                         mc.update_lyrics(want_card_lyrics, lyric_snap.as_ref());
                     }
-                    if let Some(ti) = &mut app.top_island {
-                        ti.set_cc_open(cc_open);
-                        ti.set_live_lyrics(
-                            want_top_lyrics,
-                            is_playing,
-                            lyric_snap.as_ref(),
-                            accent,
-                        );
-                        if let Some(tsnap) = timer_snap {
-                            ti.set_timer_state(tsnap, timer_finished, accent);
+                    match app.config.top_island.notch_style {
+                        NotchStyle::Classic => {
+                            if let Some(pp) = &mut app.pixel_perch {
+                                pp.force_hide();
+                            }
+                            if let Some(ti) = &mut app.top_island {
+                                ti.set_cc_open(cc_open);
+                                ti.set_live_lyrics(
+                                    want_top_lyrics,
+                                    is_playing,
+                                    lyric_snap.as_ref(),
+                                    accent,
+                                );
+                                if let Some(tsnap) = timer_snap {
+                                    ti.set_timer_state(tsnap, timer_finished, accent);
+                                }
+                                ti.poll(
+                                    &app.config.top_island,
+                                    app.config.behavior.hide_delay_ms,
+                                    app.config.behavior.hide_on_fullscreen,
+                                    app.config.appearance.island_events_enabled,
+                                    muted,
+                                    &ignore,
+                                    mon,
+                                );
+                                if let Some(wp) = &mut app.weather_popup {
+                                    if wp.is_visible() {
+                                        wp.update_data(ti.current_weather());
+                                    }
+                                }
+                            }
                         }
-                        ti.poll(
-                            &app.config.top_island,
-                            app.config.behavior.hide_delay_ms,
-                            app.config.behavior.hide_on_fullscreen,
-                            app.config.appearance.island_events_enabled,
-                            muted,
-                            &ignore,
-                            mon,
-                        );
-                        if let Some(wp) = &mut app.weather_popup {
-                            if wp.is_visible() {
-                                wp.update_data(ti.current_weather());
+                        NotchStyle::PixelPerch => {
+                            let weather_now = if let Some(ti) = &mut app.top_island {
+                                ti.force_hide();
+                                ti.poll_weather_only(
+                                    app.config.top_island.show_weather,
+                                    &app.config.top_island.weather_city,
+                                );
+                                ti.current_weather()
+                            } else {
+                                None
+                            };
+                            if let Some(wp) = &mut app.weather_popup {
+                                if wp.is_visible() {
+                                    wp.update_data(weather_now.clone());
+                                }
+                            }
+                            if let Some(pp) = &mut app.pixel_perch {
+                                pp.set_popup_open(cc_open);
+                                if let Some(tsnap) = timer_snap {
+                                    pp.set_timer_state(tsnap, timer_finished, accent);
+                                }
+                                pp.set_media_and_lyrics(
+                                    app.media_state.clone(),
+                                    lyric_snap.as_ref(),
+                                    want_top_lyrics,
+                                );
+                                pp.poll(
+                                    &app.config.top_island,
+                                    app.config.behavior.hide_on_fullscreen,
+                                    muted,
+                                    weather_now,
+                                    accent,
+                                    &ignore,
+                                    mon,
+                                );
                             }
                         }
                     }
@@ -417,11 +496,7 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                     let bg_style = app.config.top_island.bg_style;
                     let bg_style_end = app.config.top_island.bg_style_end;
                     let bg_opacity = app.config.top_island.bg_opacity;
-                    let (ax, ty) = app
-                        .top_island
-                        .as_ref()
-                        .map(|ti| (ti.anchor_center_x(), ti.bottom_y()))
-                        .unwrap_or((app.monitor_rect.right / 2, 46));
+                    let (ax, ty) = app.active_top_anchor();
                     if let Some(cc) = &mut app.control_center {
                         cc.toggle(
                             accent,
@@ -433,9 +508,7 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                             app.monitor_rect,
                         );
                         let open = cc.is_visible();
-                        if let Some(ti) = &mut app.top_island {
-                            ti.set_cc_open(open);
-                        }
+                        app.set_active_top_popup_open(open);
                     }
                 }
                 TOP_CMD_TOGGLE_CALENDAR => {
@@ -452,12 +525,17 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                     let bg_style = app.config.top_island.bg_style;
                     let bg_style_end = app.config.top_island.bg_style_end;
                     let bg_opacity = app.config.top_island.bg_opacity;
-                    let (ax, ty) = app
-                        .top_island
-                        .as_ref()
-                        .map(|ti| (ti.anchor_center_x(), ti.bottom_y()))
-                        .unwrap_or((app.monitor_rect.right / 2, 46));
+                    let (ax, ty) = app.active_top_anchor();
+                    let api_status = app.gcal_api.status();
+                    let gcal_evs = if app.gcal_api.is_connected() {
+                        app.gcal_api.snapshot()
+                    } else {
+                        app.gcal.snapshot()
+                    };
+                    let gcal_linked =
+                        !app.config.top_island.google_calendar_ics_url.trim().is_empty();
                     if let Some(cal) = &mut app.calendar {
+                        cal.update_events(gcal_evs, gcal_linked, api_status);
                         cal.toggle(
                             ax,
                             ty,
@@ -468,9 +546,7 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                             app.monitor_rect,
                         );
                         let open = cal.is_visible();
-                        if let Some(ti) = &mut app.top_island {
-                            ti.set_cc_open(open);
-                        }
+                        app.set_active_top_popup_open(open);
                     }
                 }
                 TOP_CMD_TOGGLE_WEATHER => {
@@ -487,11 +563,11 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                     let bg_style = app.config.top_island.bg_style;
                     let bg_style_end = app.config.top_island.bg_style_end;
                     let bg_opacity = app.config.top_island.bg_opacity;
-                    let (ax, ty, data) = app
+                    let (ax, ty) = app.active_top_anchor();
+                    let data = app
                         .top_island
                         .as_ref()
-                        .map(|ti| (ti.anchor_center_x(), ti.bottom_y(), ti.current_weather()))
-                        .unwrap_or((app.monitor_rect.right / 2, 46, None));
+                        .and_then(|ti| ti.current_weather());
                     if let Some(wp) = &mut app.weather_popup {
                         wp.toggle(
                             ax,
@@ -504,9 +580,7 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                             app.monitor_rect,
                         );
                         let open = wp.is_visible();
-                        if let Some(ti) = &mut app.top_island {
-                            ti.set_cc_open(open);
-                        }
+                        app.set_active_top_popup_open(open);
                     }
                 }
                 TOP_CMD_REFRESH_WEATHER => {
@@ -530,11 +604,7 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                     let bg_opacity = app.config.top_island.bg_opacity;
                     let presets = app.config.top_island.timer_presets;
                     let sound = app.config.top_island.timer_sound;
-                    let (ax, ty) = app
-                        .top_island
-                        .as_ref()
-                        .map(|ti| (ti.anchor_center_x(), ti.bottom_y()))
-                        .unwrap_or((app.monitor_rect.right / 2, 46));
+                    let (ax, ty) = app.active_top_anchor();
                     if let Some(tp) = &mut app.timer_popup {
                         tp.toggle(
                             ax,
@@ -548,9 +618,7 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                             app.monitor_rect,
                         );
                         let open = tp.is_visible();
-                        if let Some(ti) = &mut app.top_island {
-                            ti.set_cc_open(open);
-                        }
+                        app.set_active_top_popup_open(open);
                     }
                 }
                 TOP_CMD_OPEN_SETTINGS => {
@@ -579,6 +647,106 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                     let accent = app.config.appearance.effective_accent();
                     if let Some(osd) = &mut app.osd {
                         osd.toggle_mute(app.config.appearance.show_osd, accent, app.monitor_rect);
+                    }
+                }
+                TOP_CMD_MEDIA_PREV => {
+                    app.media.send(MediaCommand::Previous);
+                }
+                TOP_CMD_MEDIA_PLAY_PAUSE => {
+                    app.media.send(MediaCommand::TogglePlayPause);
+                }
+                TOP_CMD_MEDIA_NEXT => {
+                    app.media.send(MediaCommand::Next);
+                }
+                TOP_CMD_TOGGLE_NOTE => {
+                    app.config.sticky_note.enabled = !app.config.sticky_note.enabled;
+                    let _ = app.config.save();
+                    let accent = app.config.appearance.effective_accent();
+                    let ignore = app.ignore_hwnds();
+                    if let Some(sn) = &mut app.sticky_note {
+                        sn.sync(
+                            &app.config.sticky_note,
+                            accent,
+                            app.config.top_island.bg_style,
+                            app.config.top_island.bg_style_end,
+                            app.config.behavior.hide_on_fullscreen,
+                            &ignore,
+                            app.monitor_rect,
+                        );
+                    }
+                }
+                TOP_CMD_SET_WEATHER_CITY => {
+                    let typed = app
+                        .weather_popup
+                        .as_mut()
+                        .and_then(|wp| wp.take_pending_city());
+                    let city = typed.or_else(|| {
+                        read_clipboard_text()
+                            .map(|raw| raw.lines().next().unwrap_or("").trim().to_string())
+                            .filter(|c| !c.is_empty() && c.len() <= 60 && !c.contains("://"))
+                    });
+                    if let Some(city) = city {
+                        app.config.top_island.weather_city = city.clone();
+                        let _ = app.config.save();
+                        if let Some(ti) = &mut app.top_island {
+                            ti.poll_weather_only(true, &city);
+                            ti.refresh_weather();
+                        }
+                    }
+                }
+                TOP_CMD_GCAL_LINK => {
+                    let clip = read_clipboard_text().unwrap_or_default();
+                    let candidate = clip.trim();
+                    if (candidate.starts_with("https://") || candidate.starts_with("http://"))
+                        && (candidate.contains(".ics") || candidate.contains("calendar.google.com"))
+                    {
+                        app.config.top_island.google_calendar_ics_url = candidate.to_string();
+                        let _ = app.config.save();
+                        app.gcal.force_refresh(candidate);
+                        let api_status = app.gcal_api.status();
+                        if let Some(cal) = &mut app.calendar {
+                            cal.update_events(app.gcal.snapshot(), true, api_status);
+                        }
+                    } else {
+                        // Open Google Calendar settings so the user can copy their secret iCal URL
+                        launch_app("https://calendar.google.com/calendar/u/0/r/settings", "");
+                    }
+                }
+                TOP_CMD_GCAL_REFRESH => {
+                    if app.gcal_api.is_connected() {
+                        app.gcal_api.force_refresh();
+                    } else {
+                        app.gcal
+                            .force_refresh(&app.config.top_island.google_calendar_ics_url);
+                    }
+                }
+                TOP_CMD_GCAL_OAUTH_LOGIN => {
+                    app.gcal_api.start_login();
+                }
+                TOP_CMD_GCAL_MUTATE => {
+                    if let Some(m) = app.calendar.as_mut().and_then(|c| c.take_mutation()) {
+                        match m {
+                            CalendarMutation::Create {
+                                year,
+                                month,
+                                day,
+                                start_time,
+                                title,
+                            } => app.gcal_api.create_event(year, month, day, start_time, title),
+                            CalendarMutation::Update {
+                                google_id,
+                                year,
+                                month,
+                                day,
+                                start_time,
+                                title,
+                            } => app
+                                .gcal_api
+                                .update_event(google_id, year, month, day, start_time, title),
+                            CalendarMutation::Delete { google_id } => {
+                                app.gcal_api.delete_event(google_id)
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -778,13 +946,22 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
         }
         WM_SETTINGS_TEST_NOTIF => {
             let accent = app.config.appearance.effective_accent();
-            if let Some(ti) = &mut app.top_island {
-                let text = if app.config.top_island.notif_show_body {
-                    "PillDock · Notifica di test · Le notifiche di Windows appaiono qui!".to_string()
-                } else {
-                    "PillDock · Notifica di test".to_string()
-                };
-                ti.show_notification(text, app.config.top_island.notif_duration_ms, accent);
+            let text = if app.config.top_island.notif_show_body {
+                "PillDock · Notifica di test · Le notifiche di Windows appaiono qui!".to_string()
+            } else {
+                "PillDock · Notifica di test".to_string()
+            };
+            match app.config.top_island.notch_style {
+                NotchStyle::Classic => {
+                    if let Some(ti) = &mut app.top_island {
+                        ti.show_notification(text, app.config.top_island.notif_duration_ms, accent);
+                    }
+                }
+                NotchStyle::PixelPerch => {
+                    if let Some(pp) = &mut app.pixel_perch {
+                        pp.show_notification(text, app.config.top_island.notif_duration_ms, accent);
+                    }
+                }
             }
             LRESULT(0)
         }

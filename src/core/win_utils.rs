@@ -177,6 +177,43 @@ pub fn dismiss_native_alt_tab() {
     }
 }
 
+/// Reads plain Unicode text (`CF_UNICODETEXT`) from the Windows clipboard without extra crate features.
+pub fn read_clipboard_text() -> Option<String> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd: *mut std::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut std::ffi::c_void;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(hmem: *mut std::ffi::c_void) -> *const u16;
+        fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
+    }
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let mut out = None;
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        if !handle.is_null() {
+            let ptr = GlobalLock(handle);
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 && len < 4096 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                out = Some(String::from_utf16_lossy(slice));
+                GlobalUnlock(handle);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

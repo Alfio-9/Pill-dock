@@ -923,6 +923,35 @@ impl SettingsWindow {
                         "Vista sincronizzata a 3 righe sulla card",
                         self.config.appearance.music_card_lyrics,
                     );
+
+                    // Card 8: Stile Notch (Classic vs PixelPerch) + dimensioni e layout info
+                    draw_card(1676.0, 1938.0);
+                    draw_section("Stile Notch", 1684.0);
+                    let ns = self.config.top_island.notch_style;
+                    draw_seg_row(
+                        1712.0,
+                        &[
+                            ("Classic", ns == NotchStyle::Classic),
+                            ("PixelPerch", ns == NotchStyle::PixelPerch),
+                        ],
+                    );
+                    draw_section("Posizione Ora, Data e Meteo", 1804.0);
+                    let hl = self.config.top_island.perch_header_layout;
+                    draw_seg_row(
+                        1832.0,
+                        &[
+                            ("Standard", hl == PerchHeaderLayout::Standard),
+                            ("Centrato", hl == PerchHeaderLayout::Centered),
+                            ("Invertito", hl == PerchHeaderLayout::Reversed),
+                        ],
+                    );
+                    draw_toggle_row(
+                        true,
+                        1880.0,
+                        "Barra azioni rapide",
+                        "Controlli, Calendario, Meteo, Timer, Note",
+                        self.config.top_island.perch_show_quick_bar,
+                    );
                 }
                 SettingsTab::Start => {
                     // Card 1: Generale Start

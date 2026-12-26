@@ -215,6 +215,7 @@ pub struct WeatherData {
 pub struct WeatherService {
     data: Arc<Mutex<Option<WeatherData>>>,
     last_fetch: Option<Instant>,
+    last_city: String,
     fetching: Arc<Mutex<bool>>,
 }
 
@@ -223,6 +224,7 @@ impl WeatherService {
         Self {
             data: Arc::new(Mutex::new(None)),
             last_fetch: None,
+            last_city: String::new(),
             fetching: Arc::new(Mutex::new(false)),
         }
     }
@@ -234,13 +236,20 @@ impl WeatherService {
     /// Forces an immediate non-blocking background refresh (e.g. from popup Refresh button).
     pub fn force_refresh(&mut self) {
         self.last_fetch = None;
-        self.poll(true);
+        let c = self.last_city.clone();
+        self.poll(true, &c);
     }
 
-    /// Triggers a non-blocking background weather fetch at startup and every 30 minutes.
-    pub fn poll(&mut self, enabled: bool) {
+    /// Triggers a non-blocking background weather fetch at startup, when `city` changes, and every 30 minutes.
+    pub fn poll(&mut self, enabled: bool, city: &str) {
         if !enabled {
             return;
+        }
+        let city_norm = city.trim().to_string();
+        let city_changed = city_norm != self.last_city;
+        if city_changed {
+            self.last_city = city_norm.clone();
+            self.last_fetch = None;
         }
         let should_fetch = match self.last_fetch {
             None => true,
@@ -269,7 +278,8 @@ impl WeatherService {
         let data_arc = self.data.clone();
         let fetching_arc = self.fetching.clone();
         std::thread::spawn(move || {
-            let fetched = fetch_weather_wttr_json().or_else(fetch_weather_wttr_simple);
+            let fetched = fetch_weather_wttr_json(&city_norm)
+                .or_else(|| fetch_weather_wttr_simple(&city_norm));
             if let Some(w) = fetched {
                 if let Ok(mut g) = data_arc.lock() {
                     *g = Some(w);
@@ -333,9 +343,27 @@ fn italian_weekday_short(date_str: &str) -> String {
     .to_string()
 }
 
-fn fetch_weather_wttr_json() -> Option<WeatherData> {
+fn wttr_city_segment(city: &str) -> String {
+    let trimmed = city.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len() * 2);
+    for b in trimmed.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn fetch_weather_wttr_json(city_override: &str) -> Option<WeatherData> {
+    let seg = wttr_city_segment(city_override);
+    let url = format!("https://wttr.in/{}?format=j1&lang=it", seg);
     let out = Command::new("curl.exe")
-        .args(["-s", "-L", "--max-time", "8", "https://wttr.in/?format=j1&lang=it"])
+        .args(["-s", "-L", "--max-time", "8", &url])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
@@ -382,7 +410,7 @@ fn fetch_weather_wttr_json() -> Option<WeatherData> {
         .to_string();
     let kind = classify_weather_kind(en_desc);
 
-    let city = v
+    let detected_city = v
         .get("nearest_area")
         .and_then(|a| a.get(0))
         .and_then(|o| o.get("areaName"))
@@ -392,6 +420,11 @@ fn fetch_weather_wttr_json() -> Option<WeatherData> {
         .unwrap_or("Meteo locale")
         .trim()
         .to_string();
+    let city = if !city_override.trim().is_empty() {
+        city_override.trim().to_string()
+    } else {
+        detected_city
+    };
 
     // Extract 4 representative hourly slots (06:00, 12:00, 18:00, 21:00) from today
     let mut hourly = Vec::new();
@@ -496,9 +529,11 @@ fn fetch_weather_wttr_json() -> Option<WeatherData> {
     })
 }
 
-fn fetch_weather_wttr_simple() -> Option<WeatherData> {
+fn fetch_weather_wttr_simple(city_override: &str) -> Option<WeatherData> {
+    let seg = wttr_city_segment(city_override);
+    let url = format!("https://wttr.in/{}?format=%t|%C|%l", seg);
     let out = Command::new("curl.exe")
-        .args(["-s", "-L", "--max-time", "6", "https://wttr.in/?format=%t|%C"])
+        .args(["-s", "-L", "--max-time", "6", &url])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
@@ -506,7 +541,10 @@ fn fetch_weather_wttr_simple() -> Option<WeatherData> {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let (raw_temp, raw_cond) = text.split_once('|')?;
+    let mut parts = text.splitn(3, '|');
+    let raw_temp = parts.next()?;
+    let raw_cond = parts.next()?;
+    let raw_loc = parts.next().unwrap_or("").trim();
     let temp_clean = raw_temp
         .trim()
         .trim_start_matches('+')
@@ -516,11 +554,18 @@ fn fetch_weather_wttr_simple() -> Option<WeatherData> {
         return None;
     }
     let kind = classify_weather_kind(raw_cond);
+    let city = if !city_override.trim().is_empty() {
+        city_override.trim().to_string()
+    } else if !raw_loc.is_empty() {
+        raw_loc.split(',').next().unwrap_or(raw_loc).trim().to_string()
+    } else {
+        "Meteo locale".to_string()
+    };
 
     Some(WeatherData {
         temp_str: temp_clean.clone(),
         kind,
-        city: "Meteo locale".to_string(),
+        city,
         condition: raw_cond.trim().to_string(),
         feels_like: temp_clean,
         humidity: "--%".to_string(),

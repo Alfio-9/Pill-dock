@@ -443,6 +443,42 @@ impl SettingsWindow {
                         return;
                     }
                 }
+                // Notch Style selector (1712): Classic | PixelPerch
+                for (i, style) in [NotchStyle::Classic, NotchStyle::PixelPerch]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if Self::in_rect(Self::seg_btn_rect(1712.0, 2, i), fx, cy) {
+                        self.config.top_island.notch_style = style;
+                        self.notify_owner(true);
+                        self.render();
+                        return;
+                    }
+                }
+                // PixelPerch header info layout (1832): Standard | Centrato | Invertito
+                for (i, hl) in [
+                    PerchHeaderLayout::Standard,
+                    PerchHeaderLayout::Centered,
+                    PerchHeaderLayout::Reversed,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if Self::in_rect(Self::seg_btn_rect(1832.0, 3, i), fx, cy) {
+                        self.config.top_island.perch_header_layout = hl;
+                        self.notify_owner(true);
+                        self.render();
+                        return;
+                    }
+                }
+                // PixelPerch quick action bar toggle (1880)
+                if hit_toggle(1880.0) {
+                    self.config.top_island.perch_show_quick_bar =
+                        !self.config.top_island.perch_show_quick_bar;
+                    self.notify_owner(true);
+                    self.render();
+                    return;
+                }
             }
             SettingsTab::Start => {
                 // Main Start toggles (14, 62, 110)

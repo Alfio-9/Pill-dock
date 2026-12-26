@@ -577,6 +577,37 @@ impl Default for BehaviorConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum PerchHeaderLayout {
+    Standard, // Data/Ora SX · Meteo/Timer Centro · Batteria DX
+    Centered, // Meteo SX · Data/Ora Centro · Batteria DX
+    Reversed, // Batteria SX · Meteo/Timer Centro · Data/Ora DX
+}
+
+impl Default for PerchHeaderLayout {
+    fn default() -> Self {
+        Self::Standard
+    }
+}
+
+fn default_perch_scale() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotchStyle {
+    Classic,
+    PixelPerch,
+}
+
+impl Default for NotchStyle {
+    fn default() -> Self {
+        Self::Classic
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TopIslandMode {
     CompactClock,
     AlwaysFull,
@@ -619,6 +650,8 @@ impl Default for TrayPosition {
 pub struct TopIslandConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub notch_style: NotchStyle,
     #[serde(default)]
     pub mode: TopIslandMode,
     #[serde(default)]
@@ -669,12 +702,23 @@ pub struct TopIslandConfig {
     pub notif_hide_native_toast: bool,
     #[serde(default = "default_true")]
     pub show_live_lyrics: bool,
+    #[serde(default = "default_perch_scale")]
+    pub perch_scale: f32,
+    #[serde(default)]
+    pub perch_header_layout: PerchHeaderLayout,
+    #[serde(default = "default_true")]
+    pub perch_show_quick_bar: bool,
+    #[serde(default)]
+    pub weather_city: String,
+    #[serde(default)]
+    pub google_calendar_ics_url: String,
 }
 
 impl Default for TopIslandConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            notch_style: NotchStyle::Classic,
             mode: TopIslandMode::CompactClock,
             position: TopIslandPosition::Center,
             height: default_height(),
@@ -700,6 +744,11 @@ impl Default for TopIslandConfig {
             notif_duration_ms: default_notif_duration_ms(),
             notif_hide_native_toast: false,
             show_live_lyrics: true,
+            perch_scale: default_perch_scale(),
+            perch_header_layout: PerchHeaderLayout::Standard,
+            perch_show_quick_bar: true,
+            weather_city: String::new(),
+            google_calendar_ics_url: String::new(),
         }
     }
 }
@@ -1321,4 +1370,24 @@ impl DockConfig {
 
 pub fn normalize_path(path: &str) -> String {
     path.trim().replace('/', "\\").to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_island_config_defaults_notch_style_to_classic_for_legacy_json() {
+        let legacy_json = r#"{"enabled": true}"#;
+        let parsed: TopIslandConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.notch_style, NotchStyle::Classic);
+        assert!(parsed.show_live_lyrics);
+    }
+
+    #[test]
+    fn notch_style_roundtrips_pixel_perch_snake_case() {
+        let json = r#"{"enabled": true, "notch_style": "pixel_perch"}"#;
+        let parsed: TopIslandConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.notch_style, NotchStyle::PixelPerch);
+    }
 }

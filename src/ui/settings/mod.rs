@@ -5,7 +5,8 @@ mod render;
 use crate::core::config::{
     AccentColor, AltTabStyle, AppearanceConfig, AutoHideMode, BackgroundStyle, BehaviorConfig,
     ClockFormat, DockClickAction, DockConfig, IndicatorStyle, MusicCardCorner, MusicPosition,
-    RadialMenuConfig, ThemePreset, TopIslandConfig, TopIslandMode, TopIslandPosition,
+    NotchStyle, PerchHeaderLayout, RadialMenuConfig, ThemePreset, TopIslandConfig, TopIslandMode,
+    TopIslandPosition,
     TrayExpandStyle, TrayPosition,
 };
 use crate::core::layered::{trim_working_set, LayeredSurface};
@@ -90,6 +91,7 @@ enum SliderId {
     StartHeight,
     StartOpacity,
     NotifDuration,
+    PerchScale,
     WallpaperBoost,
     AltTabCardWidth,
     AltTabOpacity,

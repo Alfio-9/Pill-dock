@@ -1,5 +1,7 @@
 pub mod audio_mixer;
 pub mod audio_viz;
+pub mod gcal;
+pub mod gcal_api;
 pub mod lyrics;
 pub mod media;
 pub mod net_bt;

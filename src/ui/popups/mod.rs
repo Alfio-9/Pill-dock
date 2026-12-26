@@ -3,6 +3,7 @@ pub mod calendar;
 pub mod control_center;
 pub mod launcher;
 pub mod music_card;
+pub mod pixel_perch;
 pub mod radial_menu;
 pub mod start_menu;
 pub mod sticky_note;

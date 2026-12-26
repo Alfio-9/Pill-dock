@@ -4,7 +4,7 @@ impl SettingsWindow {
     pub(super) fn content_height(tab: SettingsTab) -> f32 {
         match tab {
             SettingsTab::Dock => 1056.0,
-            SettingsTab::Pillola => 1684.0,
+            SettingsTab::Pillola => 1958.0,
             SettingsTab::Start => 880.0,
             SettingsTab::Radiale => 520.0,
             SettingsTab::Effetti => 2700.0,
@@ -110,6 +110,7 @@ impl SettingsWindow {
                 SliderId::TopHeight => 932.0,
                 SliderId::TopOpacity => 982.0,
                 SliderId::NotifDuration => 1446.0,
+                SliderId::PerchScale => 1782.0,
                 // Tab: Effetti
                 SliderId::MagScale => 552.0,
                 SliderId::MagTilt => 602.0,
@@ -357,6 +358,11 @@ impl SettingsWindow {
                 format!("{:.1}s", self.config.top_island.notif_duration_ms as f32 / 1000.0),
                 ((self.config.top_island.notif_duration_ms as f32 - 2500.0) / 7500.0).clamp(0.0, 1.0),
             ),
+            SliderId::PerchScale => (
+                "Grandezza PixelPerch",
+                format!("{}%", (self.config.top_island.perch_scale * 100.0).round() as i32),
+                ((self.config.top_island.perch_scale - 0.85) / 0.45).clamp(0.0, 1.0),
+            ),
             SliderId::WallpaperBoost => (
                 "Vivacità colore",
                 format!(
@@ -435,6 +441,9 @@ impl SettingsWindow {
             SliderId::NotifDuration => {
                 self.config.top_island.notif_duration_ms = (2500.0 + (t * 15.0).round() * 500.0) as u64
             }
+            SliderId::PerchScale => {
+                self.config.top_island.perch_scale = (0.85 + t * 0.45).clamp(0.85, 1.30)
+            }
             SliderId::WallpaperBoost => {
                 self.config.appearance.wallpaper_accent_boost = 0.80 + (t * 20.0).round() * 0.05
             }
@@ -475,6 +484,7 @@ impl SettingsWindow {
                 SliderId::TopHeight,
                 SliderId::TopOpacity,
                 SliderId::NotifDuration,
+                SliderId::PerchScale,
             ],
             SettingsTab::Start => vec![
                 SliderId::StartWidth,

@@ -1,5 +1,7 @@
 use crate::core::config::{AccentColor, BackgroundStyle};
-use crate::ui::popups::control_center::{TOP_CMD_REFRESH_WEATHER, WM_TOP_ISLAND_CMD};
+use crate::ui::popups::control_center::{
+    TOP_CMD_REFRESH_WEATHER, TOP_CMD_SET_WEATHER_CITY, WM_TOP_ISLAND_CMD,
+};
 use crate::core::layered::{trim_working_set, LayeredSurface};
 use crate::system::sys_monitor::{WeatherData, WeatherKind};
 use std::ffi::OsStr;
@@ -23,8 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, LoadCursorW, PostMessageW, RegisterClassW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW,
     GWLP_USERDATA, HWND_TOPMOST, IDC_HAND, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, WA_INACTIVE,
-    WM_ACTIVATE, WM_LBUTTONUP, WM_NCCREATE, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_ACTIVATE, WM_CHAR, WM_KEYDOWN, WM_LBUTTONUP, WM_NCCREATE, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WEATHER_W: i32 = 332;
@@ -48,6 +50,10 @@ pub struct WeatherPopupWindow {
 
     visible: bool,
     data: Option<WeatherData>,
+    editing_city: bool,
+    city_input: String,
+    pending_city: Option<String>,
+    status_msg: Option<String>,
     accent: AccentColor,
     bg_style: BackgroundStyle,
     bg_style_end: Option<BackgroundStyle>,
@@ -109,6 +115,10 @@ impl WeatherPopupWindow {
             surface: None,
             visible: false,
             data: None,
+            editing_city: false,
+            city_input: String::new(),
+            pending_city: None,
+            status_msg: None,
             accent: AccentColor::Ice,
             bg_style: BackgroundStyle::Obsidian,
             bg_style_end: None,
@@ -202,10 +212,15 @@ impl WeatherPopupWindow {
     pub fn update_data(&mut self, data: Option<WeatherData>) {
         if self.data != data {
             self.data = data;
+            self.status_msg = None;
             if self.visible {
                 self.render();
             }
         }
+    }
+
+    pub fn take_pending_city(&mut self) -> Option<String> {
+        self.pending_city.take()
     }
 
     pub fn hide(&mut self) {
@@ -214,6 +229,8 @@ impl WeatherPopupWindow {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
             self.visible = false;
+            self.editing_city = false;
+            self.status_msg = None;
             self.surface = None;
             trim_working_set();
         }
@@ -230,11 +247,46 @@ impl WeatherPopupWindow {
         }
     }
 
+    fn city_btn_rect() -> D2D_RECT_F {
+        let ox = SHADOW_PAD as f32;
+        let oy = SHADOW_PAD as f32;
+        D2D_RECT_F {
+            left: ox + WEATHER_W as f32 - 104.0,
+            top: oy + 16.0,
+            right: ox + WEATHER_W as f32 - 50.0,
+            bottom: oy + 44.0,
+        }
+    }
+
+    fn commit_city_edit(&mut self) {
+        let city = self.city_input.trim().to_string();
+        self.editing_city = false;
+        if !city.is_empty() {
+            self.status_msg = Some(format!("Aggiornamento {}…", city));
+            self.pending_city = Some(city);
+            self.render();
+            unsafe {
+                let _ = PostMessageW(
+                    self.owner_hwnd,
+                    WM_TOP_ISLAND_CMD,
+                    WPARAM(TOP_CMD_SET_WEATHER_CITY),
+                    LPARAM(0),
+                );
+            }
+        } else {
+            self.render();
+        }
+    }
+
     fn on_left_up(&mut self, x: i32, y: i32) {
         let fx = x as f32;
         let fy = y as f32;
         let r = Self::refresh_btn_rect();
+        let c = Self::city_btn_rect();
         if fx >= r.left && fx <= r.right && fy >= r.top && fy <= r.bottom {
+            self.editing_city = false;
+            self.status_msg = Some("Aggiornamento…".to_string());
+            self.render();
             unsafe {
                 let _ = PostMessageW(
                     self.owner_hwnd,
@@ -243,6 +295,32 @@ impl WeatherPopupWindow {
                     LPARAM(0),
                 );
             }
+        } else if fx >= c.left && fx <= c.right && fy >= c.top && fy <= c.bottom {
+            if self.editing_city {
+                self.commit_city_edit();
+            } else {
+                self.editing_city = true;
+                self.city_input.clear();
+                self.render();
+            }
+        }
+    }
+
+    fn on_char(&mut self, ch: char) {
+        if !self.editing_city {
+            return;
+        }
+        if ch == '\r' || ch == '\n' {
+            self.commit_city_edit();
+        } else if ch == '\x08' {
+            self.city_input.pop();
+            self.render();
+        } else if ch == '\x1b' {
+            self.editing_city = false;
+            self.render();
+        } else if !ch.is_control() && self.city_input.chars().count() < 36 {
+            self.city_input.push(ch);
+            self.render();
         }
     }
 
@@ -472,63 +550,128 @@ impl WeatherPopupWindow {
                 None,
             );
 
-            // Refresh button
-            let rbtn = Self::refresh_btn_rect();
-            if let Ok(cb) = &card_bg {
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: rbtn,
-                        radiusX: 11.0,
-                        radiusY: 11.0,
-                    },
-                    cb,
-                );
-            }
-            if let Ok(wb) = &white_b {
-                let rw: Vec<u16> = OsStr::new("↻").encode_wide().collect();
-                rt.DrawText(
-                    &rw,
-                    &self.hour_temp_fmt,
-                    &rbtn,
-                    wb,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
-
-            if let Some(w) = &self.data {
-                // 4. Header: City + Condition
-                if let Ok(wb) = &white_b {
-                    let cw: Vec<u16> = OsStr::new(&w.city).encode_wide().collect();
-                    rt.DrawText(
-                        &cw,
-                        &self.city_fmt,
-                        &D2D_RECT_F {
-                            left: ox + 18.0,
-                            top: oy + 14.0,
-                            right: ox + pw - 54.0,
-                            bottom: oy + 36.0,
+            // City (inline edit) + Refresh buttons
+            let city_lbl = if self.editing_city { "OK" } else { "Città" };
+            for (btn_r, lbl, is_accent) in [
+                (Self::city_btn_rect(), city_lbl, self.editing_city),
+                (Self::refresh_btn_rect(), "↻", false),
+            ] {
+                if is_accent {
+                    if let Ok(ab) = &accent_b {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: btn_r,
+                                radiusX: 11.0,
+                                radiusY: 11.0,
+                            },
+                            ab,
+                        );
+                    }
+                } else if let Ok(cb) = &card_bg {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: btn_r,
+                            radiusX: 11.0,
+                            radiusY: 11.0,
                         },
+                        cb,
+                    );
+                }
+                if let Ok(wb) = &white_b {
+                    let rw: Vec<u16> = OsStr::new(lbl).encode_wide().collect();
+                    rt.DrawText(
+                        &rw,
+                        &self.hour_temp_fmt,
+                        &btn_r,
                         wb,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
                 }
-                if let Ok(mb) = &muted_b {
-                    let dw: Vec<u16> = OsStr::new(&w.condition).encode_wide().collect();
+            }
+
+            if self.editing_city {
+                // Inline city input box right in the header
+                let box_r = D2D_RECT_F {
+                    left: ox + 16.0,
+                    top: oy + 14.0,
+                    right: ox + pw - 112.0,
+                    bottom: oy + 44.0,
+                };
+                if let Ok(cb) = &card_bg {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: box_r, radiusX: 10.0, radiusY: 10.0 },
+                        cb,
+                    );
+                }
+                if let Ok(ab) = &accent_b {
+                    rt.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: box_r, radiusX: 10.0, radiusY: 10.0 },
+                        ab,
+                        1.4,
+                        None,
+                    );
+                }
+                let disp = if self.city_input.is_empty() {
+                    "Scrivi città + Invio…".to_string()
+                } else {
+                    format!("{}|", self.city_input)
+                };
+                let br = if self.city_input.is_empty() { &muted_b } else { &white_b };
+                if let Ok(b) = br {
+                    let dw: Vec<u16> = OsStr::new(&disp).encode_wide().collect();
                     rt.DrawText(
                         &dw,
                         &self.cond_fmt,
                         &D2D_RECT_F {
-                            left: ox + 18.0,
-                            top: oy + 36.0,
-                            right: ox + pw - 54.0,
-                            bottom: oy + 54.0,
+                            left: box_r.left + 10.0,
+                            top: box_r.top,
+                            right: box_r.right - 8.0,
+                            bottom: box_r.bottom,
                         },
-                        mb,
+                        b,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
+                }
+            }
+
+            if let Some(w) = &self.data {
+                // 4. Header: City + Condition (hidden while inline editing city)
+                if !self.editing_city {
+                    if let Ok(wb) = &white_b {
+                        let cw: Vec<u16> = OsStr::new(&w.city).encode_wide().collect();
+                        rt.DrawText(
+                            &cw,
+                            &self.city_fmt,
+                            &D2D_RECT_F {
+                                left: ox + 18.0,
+                                top: oy + 14.0,
+                                right: ox + pw - 112.0,
+                                bottom: oy + 36.0,
+                            },
+                            wb,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                    if let Ok(mb) = &muted_b {
+                        let sub = self.status_msg.as_deref().unwrap_or(&w.condition);
+                        let dw: Vec<u16> = OsStr::new(sub).encode_wide().collect();
+                        rt.DrawText(
+                            &dw,
+                            &self.cond_fmt,
+                            &D2D_RECT_F {
+                                left: ox + 18.0,
+                                top: oy + 36.0,
+                                right: ox + pw - 112.0,
+                                bottom: oy + 54.0,
+                            },
+                            mb,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
                 }
 
                 // 5. Hero section: Large weather icon + Big Temp + Right-side stats card
@@ -1097,6 +1240,19 @@ unsafe extern "system" fn weather_wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             wp.on_left_up(x, y);
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                wp.on_char(ch);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 as u32 == 0x1B && wp.editing_city {
+                wp.editing_city = false;
+                wp.render();
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

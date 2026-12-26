@@ -539,6 +539,20 @@ impl TopIslandWindow {
         self.last_weather.clone()
     }
 
+    /// Updates the weather cache without showing or polling the Classic Top Island UI
+    /// (used when PixelPerch notch style is active so weather is never duplicated).
+    pub fn poll_weather_only(&mut self, show_weather: bool, city: &str) {
+        self.weather.poll(show_weather, city);
+        self.last_weather = self.weather.current();
+    }
+
+    /// Immediately hides the Classic Top Island and frees its DIB surface when switching notch style.
+    pub fn force_hide(&mut self) {
+        self.target_hidden = true;
+        self.hide_progress = 1.0;
+        self.hide();
+    }
+
     pub fn refresh_weather(&mut self) {
         self.weather.force_refresh();
     }
@@ -920,7 +934,7 @@ impl TopIslandWindow {
             return;
         }
 
-        self.weather.poll(self.show_weather);
+        self.weather.poll(self.show_weather, &cfg.weather_city);
         let cur_weather = if self.show_weather {
             self.weather.current()
         } else {

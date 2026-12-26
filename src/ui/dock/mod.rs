@@ -7,22 +7,26 @@ use crate::ui::popups::alt_tab::{
     AltTabWindow, WM_ALT_TAB_CANCEL, WM_ALT_TAB_COMMIT, WM_ALT_TAB_DIR, WM_ALT_TAB_STEP,
 };
 use crate::system::audio_viz::{AudioVisualizer, AudioVizSnapshot};
-use crate::ui::popups::calendar::CalendarWindow;
+use crate::ui::popups::calendar::{CalendarMutation, CalendarWindow};
 use crate::core::config::{
     AutoHideMode, DockClickAction, DockConfig, IndicatorStyle, MusicCardCorner, MusicPosition,
-    RadialAction,
+    NotchStyle, RadialAction,
 };
 use crate::core::hooks::{
     clear_dock_hwnd, desktop_mouse_hook, is_game_active as is_hook_game_active, set_dock_hwnd,
     set_game_active as set_hook_game_active, sync_flags as sync_hook_flags_atomic, win_key_hook,
 };
 use crate::core::win_utils::{
-    dismiss_native_alt_tab, get_xy_lparam, primary_monitor_rect, send_win_combo, BusyGuard,
+    dismiss_native_alt_tab, get_xy_lparam, primary_monitor_rect, read_clipboard_text,
+    send_win_combo, BusyGuard,
 };
 use crate::ui::popups::control_center::{
-    ControlCenterWindow, TOP_CMD_OPEN_LAUNCHER, TOP_CMD_OPEN_SETTINGS, TOP_CMD_REFRESH_WEATHER,
-    TOP_CMD_TOGGLE_CALENDAR, TOP_CMD_TOGGLE_CC, TOP_CMD_TOGGLE_MUTE, TOP_CMD_TOGGLE_TIMER,
-    TOP_CMD_TOGGLE_WEATHER, TOP_CMD_VOL_DOWN, TOP_CMD_VOL_UP, WM_TOP_ISLAND_CMD,
+    ControlCenterWindow, TOP_CMD_GCAL_LINK, TOP_CMD_GCAL_MUTATE, TOP_CMD_GCAL_OAUTH_LOGIN,
+    TOP_CMD_GCAL_REFRESH, TOP_CMD_MEDIA_NEXT, TOP_CMD_MEDIA_PLAY_PAUSE, TOP_CMD_MEDIA_PREV,
+    TOP_CMD_OPEN_LAUNCHER, TOP_CMD_OPEN_SETTINGS, TOP_CMD_REFRESH_WEATHER,
+    TOP_CMD_SET_WEATHER_CITY, TOP_CMD_TOGGLE_CALENDAR, TOP_CMD_TOGGLE_CC, TOP_CMD_TOGGLE_MUTE,
+    TOP_CMD_TOGGLE_NOTE, TOP_CMD_TOGGLE_TIMER, TOP_CMD_TOGGLE_WEATHER, TOP_CMD_VOL_DOWN,
+    TOP_CMD_VOL_UP, WM_TOP_ISLAND_CMD,
 };
 use crate::ui::popups::sticky_note::{StickyNoteWindow, WM_NOTE_CHANGED, WM_TOGGLE_NOTE};
 use crate::ui::popups::timer_popup::TimerPopupWindow;
@@ -31,6 +35,8 @@ use crate::ui::overlays::focus_dimmer::FocusDimmer;
 use crate::core::icons::IconCache;
 use crate::ui::popups::launcher::LauncherWindow;
 use crate::core::layered::{create_shared_dc_rt, trim_working_set, LayeredSurface};
+use crate::system::gcal::GoogleCalendarService;
+use crate::system::gcal_api::GoogleCalendarApiService;
 use crate::system::lyrics::LyricsService;
 use crate::system::media::{MediaCommand, MediaController, MediaState};
 use crate::ui::popups::music_card::{
@@ -46,6 +52,7 @@ use crate::ui::settings::{
 use crate::ui::popups::start_menu::{open_native_windows_start, StartMenuWindow, WM_TOGGLE_START};
 use crate::system::taskbar::TaskbarGuard;
 use crate::ui::overlays::tooltip::TooltipWindow;
+use crate::ui::popups::pixel_perch::PixelPerchNotch;
 use crate::ui::popups::top_island::TopIslandWindow;
 use crate::system::touchpad::{register_touchpad_raw_input, TouchpadEvent, TouchpadGestureTracker};
 use crate::system::tray::{
@@ -178,6 +185,7 @@ pub struct DockApp {
     osd: Option<Box<OsdWindow>>,
     settings: Option<Box<SettingsWindow>>,
     top_island: Option<Box<TopIslandWindow>>,
+    pixel_perch: Option<Box<PixelPerchNotch>>,
     control_center: Option<Box<ControlCenterWindow>>,
     calendar: Option<Box<CalendarWindow>>,
     weather_popup: Option<Box<WeatherPopupWindow>>,
@@ -197,6 +205,8 @@ pub struct DockApp {
     media: MediaController,
     media_state: Option<MediaState>,
     lyrics: LyricsService,
+    gcal: GoogleCalendarService,
+    gcal_api: GoogleCalendarApiService,
     audio_viz: AudioVisualizer,
     viz_snap: AudioVizSnapshot,
     tray: Option<TrayIcon>,
@@ -318,6 +328,7 @@ impl DockApp {
             osd: None,
             settings: None,
             top_island: None,
+            pixel_perch: None,
             control_center: None,
             calendar: None,
             weather_popup: None,
@@ -337,6 +348,8 @@ impl DockApp {
             media,
             media_state: None,
             lyrics: LyricsService::start(),
+            gcal: GoogleCalendarService::new(),
+            gcal_api: GoogleCalendarApiService::new(),
             audio_viz,
             viz_snap: AudioVizSnapshot::default(),
             tray: None,
@@ -451,6 +464,14 @@ impl DockApp {
                 &dwrite,
             )
             .ok();
+            app.pixel_perch = PixelPerchNotch::new(
+                hinstance,
+                hwnd,
+                app.d2d_factory.clone(),
+                shared_rt.clone(),
+                &dwrite,
+            )
+            .ok();
             app.control_center = ControlCenterWindow::new(
                 hinstance,
                 hwnd,
@@ -459,7 +480,7 @@ impl DockApp {
                 &dwrite,
             )
             .ok();
-            app.calendar = CalendarWindow::new(hinstance, shared_rt.clone(), &dwrite).ok();
+            app.calendar = CalendarWindow::new(hinstance, hwnd, shared_rt.clone(), &dwrite).ok();
             app.weather_popup =
                 WeatherPopupWindow::new(hinstance, hwnd, shared_rt.clone(), &dwrite).ok();
             app.timer_popup = TimerPopupWindow::new(hinstance, shared_rt.clone(), &dwrite).ok();
@@ -614,6 +635,9 @@ impl DockApp {
         if let Some(ti) = &self.top_island {
             v.push(ti.hwnd);
         }
+        if let Some(pp) = &self.pixel_perch {
+            v.push(pp.hwnd);
+        }
         if let Some(cc) = &self.control_center {
             v.push(cc.hwnd);
         }
@@ -645,6 +669,30 @@ impl DockApp {
             v.push(at.hwnd);
         }
         v
+    }
+
+    pub(super) fn active_top_anchor(&self) -> (i32, i32) {
+        match self.config.top_island.notch_style {
+            NotchStyle::Classic => self
+                .top_island
+                .as_ref()
+                .map(|ti| (ti.anchor_center_x(), ti.bottom_y()))
+                .unwrap_or((self.monitor_rect.right / 2, 46)),
+            NotchStyle::PixelPerch => self
+                .pixel_perch
+                .as_ref()
+                .map(|pp| (pp.anchor_center_x(), pp.bottom_y()))
+                .unwrap_or((self.monitor_rect.right / 2, 42)),
+        }
+    }
+
+    pub(super) fn set_active_top_popup_open(&mut self, open: bool) {
+        if let Some(ti) = &mut self.top_island {
+            ti.set_cc_open(open);
+        }
+        if let Some(pp) = &mut self.pixel_perch {
+            pp.set_popup_open(open);
+        }
     }
 
     fn current_surface_width(&self) -> i32 {

@@ -58,6 +58,15 @@ pub const TOP_CMD_TOGGLE_CALENDAR: usize = 7;
 pub const TOP_CMD_TOGGLE_WEATHER: usize = 8;
 pub const TOP_CMD_REFRESH_WEATHER: usize = 9;
 pub const TOP_CMD_TOGGLE_TIMER: usize = 10;
+pub const TOP_CMD_MEDIA_PREV: usize = 11;
+pub const TOP_CMD_MEDIA_PLAY_PAUSE: usize = 12;
+pub const TOP_CMD_MEDIA_NEXT: usize = 13;
+pub const TOP_CMD_TOGGLE_NOTE: usize = 14;
+pub const TOP_CMD_SET_WEATHER_CITY: usize = 15;
+pub const TOP_CMD_GCAL_LINK: usize = 16;
+pub const TOP_CMD_GCAL_REFRESH: usize = 17;
+pub const TOP_CMD_GCAL_MUTATE: usize = 18;
+pub const TOP_CMD_GCAL_OAUTH_LOGIN: usize = 19;
 
 const TIMER_CC_FLUID: usize = 1;
 const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
