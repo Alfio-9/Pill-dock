@@ -1,8 +1,10 @@
-use crate::core::config::{AccentColor, BackgroundStyle, StickyNoteConfig};
+use crate::core::config::{
+    accent_rgb_key, AccentColor, BackgroundStyle, StickyNoteConfig, SurfaceStyleCfg,
+};
 use crate::core::layered::{trim_working_set, LayeredSurface};
 use crate::core::win_utils::primary_monitor_rect;
 use crate::system::windows_tracker::is_game_active;
-use crate::ui::chrome::{draw_surface, SurfaceSpec};
+use crate::ui::chrome::{draw_surface, global_surface_cfg, SurfaceSpec};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use windows::core::w;
@@ -50,6 +52,8 @@ pub struct StickyNoteWindow {
 
     pub config: StickyNoteConfig,
     accent: AccentColor,
+    accent_rgb_key: u32,
+    surface_cfg: SurfaceStyleCfg,
     bg_style: BackgroundStyle,
     bg_style_end: Option<BackgroundStyle>,
     visible: bool,
@@ -122,6 +126,8 @@ impl StickyNoteWindow {
             surface: None,
             config: cfg,
             accent: AccentColor::Ice,
+            accent_rgb_key: accent_rgb_key(AccentColor::Ice),
+            surface_cfg: global_surface_cfg(),
             bg_style: BackgroundStyle::Obsidian,
             bg_style_end: None,
             visible: false,
@@ -181,8 +187,11 @@ impl StickyNoteWindow {
             return;
         }
 
+        let new_accent_key = accent_rgb_key(accent);
+        let new_surface_cfg = global_surface_cfg();
         let mut changed = !self.visible
-            || accent != self.accent
+            || new_accent_key != self.accent_rgb_key
+            || new_surface_cfg != self.surface_cfg
             || bg_style != self.bg_style
             || bg_style_end != self.bg_style_end
             || cfg.width != self.config.width
@@ -225,6 +234,8 @@ impl StickyNoteWindow {
         }
 
         self.accent = accent;
+        self.accent_rgb_key = new_accent_key;
+        self.surface_cfg = new_surface_cfg;
         self.bg_style = bg_style;
         self.bg_style_end = bg_style_end;
 

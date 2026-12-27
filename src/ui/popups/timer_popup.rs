@@ -163,6 +163,26 @@ impl TimerPopupWindow {
         self.visible
     }
 
+    pub fn update_theme_and_cfg(
+        &mut self,
+        accent: AccentColor,
+        bg_style: BackgroundStyle,
+        bg_style_end: Option<BackgroundStyle>,
+        bg_opacity: f32,
+        presets: [u32; 3],
+        sound_enabled: bool,
+    ) {
+        self.accent = accent;
+        self.bg_style = bg_style;
+        self.bg_style_end = bg_style_end;
+        self.bg_opacity = bg_opacity;
+        self.presets = presets;
+        self.sound_enabled = sound_enabled;
+        if self.visible {
+            self.render();
+        }
+    }
+
     pub fn snapshot(&self) -> TimerSnapshot {
         let active = self.running || (self.remaining_secs > 0 && self.remaining_secs < self.total_secs);
         TimerSnapshot {
@@ -175,8 +195,12 @@ impl TimerPopupWindow {
 
     /// Advances the countdown clock. Returns `true` on the exact tick the timer reaches 00:00.
     pub fn tick(&mut self, presets: [u32; 3], sound_enabled: bool) -> bool {
+        let presets_changed = self.presets != presets;
         self.presets = presets;
         self.sound_enabled = sound_enabled;
+        if presets_changed && self.visible {
+            self.render();
+        }
         if !self.running {
             return false;
         }

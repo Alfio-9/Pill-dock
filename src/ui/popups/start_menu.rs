@@ -1,4 +1,4 @@
-use crate::core::config::{normalize_path, AccentColor, PinnedApp, StartMenuConfig};
+use crate::core::config::{normalize_path, AccentColor, PinnedApp, StartMenuConfig, SurfaceMode};
 use crate::core::icons::IconCache;
 use crate::core::layered::{trim_working_set, LayeredSurface};
 use crate::core::win_utils::primary_monitor_rect;
@@ -7,7 +7,7 @@ use crate::system::apps_catalog::{
 };
 use crate::system::lyrics::url_encode;
 use crate::system::windows_tracker::launch_app;
-use crate::ui::chrome::{draw_surface, SurfaceSpec};
+use crate::ui::chrome::{draw_surface, global_surface_cfg, SurfaceSpec};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -116,6 +116,7 @@ pub struct StartMenuWindow {
     query: String,
     scroll_y: f32,
     hovered: Option<StartHit>,
+    cursor_local: Option<(f32, f32)>,
     power_open: bool,
     ctx_menu: Option<ContextMenuState>,
     pending_action: Option<StartMenuAction>,
@@ -187,6 +188,7 @@ impl StartMenuWindow {
             query: String::new(),
             scroll_y: 0.0,
             hovered: None,
+            cursor_local: None,
             power_open: false,
             ctx_menu: None,
             pending_action: None,
@@ -247,11 +249,19 @@ impl StartMenuWindow {
         }
     }
 
-    pub fn sync_from_config(&mut self, cfg: &StartMenuConfig, pinned: &[PinnedApp]) {
+    pub fn sync_from_config(
+        &mut self,
+        cfg: &StartMenuConfig,
+        accent: AccentColor,
+        pinned: &[PinnedApp],
+        dock_top_y: i32,
+        monitor_rect: RECT,
+    ) {
         self.cfg = cfg.clone();
         self.cfg.width = self.cfg.width.clamp(440, 720);
         self.cfg.height = self.cfg.height.clamp(440, 760);
         self.cfg.pinned_cols = self.cfg.pinned_cols.clamp(4, 6);
+        self.accent = accent;
         self.pinned = pinned
             .iter()
             .map(|p| StartApp {
@@ -263,6 +273,13 @@ impl StartMenuWindow {
             .collect();
         self.rebuild_filter();
         if self.visible {
+            let mon_w = monitor_rect.right - monitor_rect.left;
+            let win_w = self.cfg.width + SHADOW_PAD * 2;
+            let win_h = self.cfg.height + SHADOW_PAD * 2;
+            self.pos_x = monitor_rect.left + (mon_w - win_w) / 2;
+            let bottom_anchor = dock_top_y.min(monitor_rect.bottom - 18);
+            self.pos_y = (bottom_anchor - self.cfg.height - 10 - SHADOW_PAD)
+                .clamp(monitor_rect.top + 12 - SHADOW_PAD, monitor_rect.bottom - win_h + SHADOW_PAD);
             self.render();
         }
     }
@@ -340,6 +357,7 @@ impl StartMenuWindow {
             self.power_open = false;
             self.ctx_menu = None;
             self.hovered = None;
+            self.cursor_local = None;
             self.surface = None;
             self.bitmap_cache.clear();
             trim_working_set();
@@ -584,7 +602,15 @@ impl StartMenuWindow {
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
         let hit = self.hit_test(x, y);
-        if hit != self.hovered {
+        let prev_cur = self.cursor_local;
+        self.cursor_local = Some((x as f32, y as f32));
+        let scfg = global_surface_cfg();
+        let spec_moved = scfg.mode == SurfaceMode::LiquidGlass
+            && scfg.cursor_specular
+            && prev_cur
+                .map(|(px, py)| (px - x as f32).abs() + (py - y as f32).abs() >= 4.0)
+                .unwrap_or(true);
+        if hit != self.hovered || spec_moved {
             self.hovered = hit;
             self.render();
         }
@@ -991,7 +1017,7 @@ impl StartMenuWindow {
                     bg_style_end: self.cfg.bg_style_end,
                     opacity: (self.cfg.bg_opacity.max(0.80) + 0.06).min(0.97),
                     accent_rgb: (ar, ag, ab),
-                    cursor_local: None,
+                    cursor_local: self.cursor_local,
                     flush_top: false,
                     draw_shadow: true,
                 },

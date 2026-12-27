@@ -1,11 +1,11 @@
 use crate::core::config::{
-    AccentColor, BackgroundStyle, ClockFormat, TopIslandConfig, TopIslandMode, TopIslandPosition,
-    TrayExpandStyle, TrayPosition,
+    accent_rgb_key, AccentColor, BackgroundStyle, ClockFormat, SurfaceMode, SurfaceStyleCfg,
+    TopIslandConfig, TopIslandMode, TopIslandPosition, TrayExpandStyle, TrayPosition,
 };
 use crate::ui::popups::control_center::{
-    read_battery_status, TOP_CMD_OPEN_SETTINGS, TOP_CMD_TOGGLE_CALENDAR, TOP_CMD_TOGGLE_CC,
-    TOP_CMD_TOGGLE_MUTE, TOP_CMD_TOGGLE_TIMER, TOP_CMD_TOGGLE_WEATHER, TOP_CMD_VOL_DOWN,
-    TOP_CMD_VOL_UP, WM_TOP_ISLAND_CMD,
+    read_battery_status, TOP_CMD_OPEN_SETTINGS, TOP_CMD_OPEN_TASKMGR, TOP_CMD_TOGGLE_CALENDAR,
+    TOP_CMD_TOGGLE_CC, TOP_CMD_TOGGLE_MUTE, TOP_CMD_TOGGLE_TIMER, TOP_CMD_TOGGLE_WEATHER,
+    TOP_CMD_VOL_DOWN, TOP_CMD_VOL_UP, WM_TOP_ISLAND_CMD,
 };
 use crate::core::icons::IconCache;
 use crate::core::layered::{trim_working_set, LayeredSurface};
@@ -15,7 +15,7 @@ use crate::system::sys_monitor::{SysMonitor, WeatherData, WeatherKind, WeatherSe
 use crate::ui::popups::timer_popup::TimerSnapshot;
 use crate::system::tray_apps::{list_running_tray_apps, terminate_process_by_pid, BgTrayApp};
 use crate::system::windows_tracker::{is_fullscreen_active, is_game_active, launch_app};
-use crate::ui::chrome::{draw_surface, SurfaceSpec};
+use crate::ui::chrome::{draw_surface, global_surface_cfg, SurfaceSpec};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -96,6 +96,7 @@ enum TopHit {
     Clock,
     Weather,
     Timer,
+    SysMonitor,
     Collapse,
 }
 
@@ -141,6 +142,7 @@ pub struct TopIslandWindow {
     tray_expanded: bool,
     cc_open: bool,
     hovered: Option<TopHit>,
+    cursor_local: Option<(f32, f32)>,
     tracking_mouse: bool,
 
     last_clock_str: String,
@@ -165,6 +167,8 @@ pub struct TopIslandWindow {
     show_timer_btn: bool,
     timer_snap: TimerSnapshot,
     accent: AccentColor,
+    accent_rgb_key: u32,
+    surface_cfg: SurfaceStyleCfg,
     sys_monitor: SysMonitor,
     weather: WeatherService,
     last_weather: Option<WeatherData>,
@@ -295,6 +299,7 @@ impl TopIslandWindow {
             tray_expanded: false,
             cc_open: false,
             hovered: None,
+            cursor_local: None,
             tracking_mouse: false,
             last_clock_str: String::new(),
             battery_pct: 100,
@@ -323,6 +328,8 @@ impl TopIslandWindow {
                 total_secs: 0,
             },
             accent: AccentColor::Ice,
+            accent_rgb_key: accent_rgb_key(AccentColor::Ice),
+            surface_cfg: global_surface_cfg(),
             sys_monitor: SysMonitor::new(),
             weather: WeatherService::new(),
             last_weather: None,
@@ -543,7 +550,91 @@ impl TopIslandWindow {
     /// (used when PixelPerch notch style is active so weather is never duplicated).
     pub fn poll_weather_only(&mut self, show_weather: bool, city: &str) {
         self.weather.poll(show_weather, city);
-        self.last_weather = self.weather.current();
+        self.last_weather = if show_weather {
+            self.weather.current()
+        } else {
+            None
+        };
+    }
+
+    /// Detects system events (charger / USB / Bluetooth) for external display (e.g. PixelPerch)
+    /// without showing the Classic Top Island UI.
+    pub fn poll_system_event_only(&mut self, island_events_enabled: bool) -> Option<(String, u64)> {
+        let (pct, chg) = read_battery_status();
+        if !self.events_initialized {
+            self.events_initialized = true;
+            self.charging = chg;
+            self.prev_drives_mask = unsafe { GetLogicalDrives() };
+            if island_events_enabled {
+                for d in list_bluetooth_devices() {
+                    if d.connected {
+                        self.prev_bt_connected.insert(d.name);
+                    }
+                }
+            }
+            return None;
+        }
+        if !island_events_enabled {
+            self.charging = chg;
+            self.prev_drives_mask = unsafe { GetLogicalDrives() };
+            return None;
+        }
+        if chg != self.charging {
+            self.charging = chg;
+            let title = if chg {
+                format!("⚡ In carica · {}%", pct)
+            } else {
+                format!("🔋 Batteria · {}%", pct)
+            };
+            return Some((title, if chg { 3200 } else { 2800 }));
+        }
+        let cur_mask = unsafe { GetLogicalDrives() };
+        if cur_mask != self.prev_drives_mask {
+            let added = cur_mask & !self.prev_drives_mask;
+            let removed = self.prev_drives_mask & !cur_mask;
+            self.prev_drives_mask = cur_mask;
+            if added != 0 {
+                let letter = (b'A' + added.trailing_zeros() as u8) as char;
+                return Some((format!("USB connessa ({}:)", letter), 3200));
+            } else if removed != 0 {
+                let letter = (b'A' + removed.trailing_zeros() as u8) as char;
+                return Some((format!("USB rimossa ({}:)", letter), 2800));
+            }
+        }
+        if self.last_bt_check.elapsed().as_millis() >= 2500 {
+            self.last_bt_check = Instant::now();
+            let mut cur_bt = HashSet::new();
+            for d in list_bluetooth_devices() {
+                if d.connected {
+                    cur_bt.insert(d.name);
+                }
+            }
+            let ev = if let Some(name) = cur_bt.difference(&self.prev_bt_connected).next() {
+                Some((format!("Connesso · {}", name), 3400))
+            } else {
+                self.prev_bt_connected
+                    .difference(&cur_bt)
+                    .next()
+                    .map(|name| (format!("Disconnesso · {}", name), 2800))
+            };
+            self.prev_bt_connected = cur_bt;
+            if ev.is_some() {
+                return ev;
+            }
+        }
+        None
+    }
+
+    pub fn dismiss_win_notification(&mut self) {
+        if matches!(
+            self.active_event.as_ref().map(|e| e.kind),
+            Some(EventKind::WinNotification)
+        ) {
+            self.active_event = None;
+            if self.visible {
+                self.render();
+            }
+        }
     }
 
     /// Immediately hides the Classic Top Island and frees its DIB surface when switching notch style.
@@ -662,6 +753,7 @@ impl TopIslandWindow {
     pub fn poll(
         &mut self,
         cfg: &TopIslandConfig,
+        accent: AccentColor,
         hide_delay_ms: u64,
         hide_on_fullscreen: bool,
         island_events_enabled: bool,
@@ -671,6 +763,8 @@ impl TopIslandWindow {
     ) {
         self.monitor_rect = monitor_rect;
         let new_h = cfg.height.clamp(42, 72);
+        let new_accent_key = accent_rgb_key(accent);
+        let new_surface_cfg = global_surface_cfg();
         let style_changed = new_h != self.pill_h
             || cfg.bg_style != self.bg_style
             || cfg.bg_style_end != self.bg_style_end
@@ -687,8 +781,13 @@ impl TopIslandWindow {
             || cfg.show_sys_monitor != self.show_sys_monitor
             || cfg.show_weather != self.show_weather
             || cfg.show_collapse_btn != self.show_collapse_btn
-            || cfg.show_timer_btn != self.show_timer_btn;
+            || cfg.show_timer_btn != self.show_timer_btn
+            || new_accent_key != self.accent_rgb_key
+            || new_surface_cfg != self.surface_cfg;
         self.pill_h = new_h;
+        self.accent = accent;
+        self.accent_rgb_key = new_accent_key;
+        self.surface_cfg = new_surface_cfg;
         self.bg_style = cfg.bg_style;
         self.bg_style_end = cfg.bg_style_end;
         self.bg_opacity = cfg.bg_opacity;
@@ -1358,6 +1457,19 @@ impl TopIslandWindow {
             ));
         }
 
+        // Clickable CPU / RAM / Net monitor -> opens standalone Pill Task Manager
+        if let Some(sx) = layout.sys_x {
+            list.push((
+                TopHit::SysMonitor,
+                D2D_RECT_F {
+                    left: ox + left_extra + sx - 4.0,
+                    top: oy + 6.0,
+                    right: ox + left_extra + sx + 164.0,
+                    bottom: oy + ph - 6.0,
+                },
+            ));
+        }
+
         // Collapse chevron `^` (optional)
         if let Some(col_off) = layout.collapse_off {
             let col_cx = body_right - col_off;
@@ -1459,7 +1571,15 @@ impl TopIslandWindow {
             }
         }
         let hit = self.hit_test(x, y);
-        if hit != self.hovered {
+        let prev_cur = self.cursor_local;
+        self.cursor_local = Some((x as f32, y as f32));
+        let scfg = global_surface_cfg();
+        let spec_moved = scfg.mode == SurfaceMode::LiquidGlass
+            && scfg.cursor_specular
+            && prev_cur
+                .map(|(px, py)| (px - x as f32).abs() + (py - y as f32).abs() >= 4.0)
+                .unwrap_or(true);
+        if hit != self.hovered || spec_moved {
             self.hovered = hit;
             self.render();
         }
@@ -1467,7 +1587,8 @@ impl TopIslandWindow {
 
     fn on_mouse_leave(&mut self) {
         self.tracking_mouse = false;
-        if self.hovered.is_some() {
+        let had_cur = self.cursor_local.take().is_some();
+        if self.hovered.is_some() || had_cur {
             self.hovered = None;
             self.render();
         }
@@ -1506,6 +1627,7 @@ impl TopIslandWindow {
             TopHit::Clock => self.send_owner_cmd(TOP_CMD_TOGGLE_CALENDAR),
             TopHit::Weather => self.send_owner_cmd(TOP_CMD_TOGGLE_WEATHER),
             TopHit::Timer => self.send_owner_cmd(TOP_CMD_TOGGLE_TIMER),
+            TopHit::SysMonitor => self.send_owner_cmd(TOP_CMD_OPEN_TASKMGR),
             TopHit::Collapse => {
                 self.last_fs_hover = None;
                 self.collapse_cooldown = Some(Instant::now());
@@ -1757,7 +1879,7 @@ impl TopIslandWindow {
                     bg_style_end: self.bg_style_end,
                     opacity: self.bg_opacity,
                     accent_rgb: self.accent.rgb(),
-                    cursor_local: None,
+                    cursor_local: self.cursor_local,
                     flush_top: false,
                     draw_shadow: true,
                 },

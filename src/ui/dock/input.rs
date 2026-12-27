@@ -86,6 +86,7 @@ impl DockApp {
                     self.config.music_card.y = Some(mc.pos_y);
                     let _ = self.config.save();
                 }
+                self.sync_settings_window();
                 self.hovered_media_btn = None;
                 self.compute_layout();
                 self.render();
@@ -506,39 +507,40 @@ impl DockApp {
                 self.config.behavior.auto_hide_mode = AutoHideMode::Smart;
                 let _ = self.config.save();
                 self.update_auto_hide_state();
+                self.sync_settings_window();
             }
             CMD_TRAY_ALWAYS_VISIBLE => {
                 self.config.behavior.auto_hide_mode = AutoHideMode::AlwaysVisible;
                 let _ = self.config.save();
                 self.target_hidden = false;
                 self.ensure_anim_timer();
+                self.sync_settings_window();
             }
             CMD_TRAY_ALWAYS_HIDE => {
                 self.config.behavior.auto_hide_mode = AutoHideMode::AlwaysHide;
                 let _ = self.config.save();
                 self.update_auto_hide_state();
+                self.sync_settings_window();
             }
             CMD_TRAY_TOGGLE_NATIVE_TASKBAR => {
                 let new_val = !self.config.behavior.hide_native_taskbar;
                 self.config.behavior.hide_native_taskbar = new_val;
                 self.taskbar_guard.set_hidden(new_val);
                 let _ = self.config.save();
+                self.sync_settings_window();
             }
             CMD_TRAY_TOGGLE_MAGNIFICATION => {
+                let prev = self.config.clone();
                 self.config.appearance.magnification_enabled =
                     !self.config.appearance.magnification_enabled;
-                let _ = self.config.save();
-                self.ensure_anim_timer();
+                self.apply_live_config(&prev, true);
+                self.sync_settings_window();
             }
             CMD_TRAY_TOGGLE_MUSIC => {
+                let prev = self.config.clone();
                 self.config.appearance.show_music_pill = !self.config.appearance.show_music_pill;
-                if !self.config.appearance.show_music_pill {
-                    if let Some(mc) = &mut self.music_card {
-                        mc.redock();
-                    }
-                }
-                let _ = self.config.save();
-                self.refresh_items();
+                self.apply_live_config(&prev, true);
+                self.sync_settings_window();
             }
             CMD_TRAY_SETTINGS => {
                 self.monitor_rect = primary_monitor_rect();
@@ -551,14 +553,13 @@ impl DockApp {
                 launch_app(&path.to_string_lossy(), "");
             }
             CMD_TRAY_RELOAD => {
+                let prev = self.config.clone();
                 self.config = DockConfig::load_or_create();
-                self.sync_hook_flags();
-                self.taskbar_guard
-                    .set_hidden(self.config.behavior.hide_native_taskbar);
                 self.bitmap_cache.clear();
                 self.art_bitmap = None;
                 self.refresh_items();
-                self.render();
+                self.apply_live_config(&prev, false);
+                self.sync_settings_window();
             }
             CMD_TRAY_EXIT => unsafe {
                 PostQuitMessage(0);

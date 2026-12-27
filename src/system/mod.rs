@@ -10,6 +10,8 @@ pub mod net_bt;
 pub mod quicklook_loader;
 pub mod sys_monitor;
 pub mod taskbar;
+pub mod taskmgr_engine;
+pub mod taskmgr_extras;
 pub mod touchpad;
 pub mod tray;
 pub mod tray_apps;

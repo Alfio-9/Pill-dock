@@ -47,7 +47,9 @@ pub(super) enum ToggleId {
     LiquidCursorSpecular,
     AltTabLivePreviews,
     AltTabShowCloseBtn,
+    AltTabShowAllDesktops,
     QuickLookEnabled,
+    TaskMgrInterceptShortcut,
     HideNativeTaskbar,
     HideOnFullscreen,
     Autostart,
@@ -89,6 +91,7 @@ pub(super) enum ActionId {
     RefreshWallpaperAccent,
     TestNotification,
     RestoreHiddenStartApps,
+    OpenTaskMgr,
     ResetRadial,
     ResetAllDefaults,
     OpenConfigJson,
@@ -161,10 +164,22 @@ impl SettingsWindow {
                     id: SegId::ThemePreset,
                     title: None,
                     options: vec![
-                        (ThemePreset::ObsidianMinimal.label(), false),
-                        (ThemePreset::IceNord.label(), false),
-                        (ThemePreset::NeonViolet.label(), false),
-                        (ThemePreset::LiquidGlass.label(), false),
+                        (
+                            ThemePreset::ObsidianMinimal.label(),
+                            ThemePreset::ObsidianMinimal.matches(&self.config),
+                        ),
+                        (
+                            ThemePreset::IceNord.label(),
+                            ThemePreset::IceNord.matches(&self.config),
+                        ),
+                        (
+                            ThemePreset::NeonViolet.label(),
+                            ThemePreset::NeonViolet.matches(&self.config),
+                        ),
+                        (
+                            ThemePreset::LiquidGlass.label(),
+                            ThemePreset::LiquidGlass.matches(&self.config),
+                        ),
                     ],
                     hint: "Applica in un click sfondo, colore d'accento e opacità coordinati su Dock, Pillola e Start.",
                     enabled: true,
@@ -198,7 +213,7 @@ impl SettingsWindow {
                         RowDef::Toggle {
                             id: ToggleId::LiquidCursorSpecular,
                             title: "Riflesso al cursore",
-                            desc: "",
+                            desc: "Illumina il bordo del vetro seguendo la posizione del puntatore.",
                             value: self.config.appearance.liquid_cursor_specular,
                             enabled: is_lg,
                         },
@@ -420,11 +435,23 @@ impl SettingsWindow {
 
         let notif_on = on && self.config.top_island.show_win_notifications;
         let ns = self.config.top_island.notch_style;
+        let is_classic = ns == NotchStyle::Classic;
         let ns_hint = match ns {
             NotchStyle::Classic => "Pillola flottante staccata dal bordo superiore dello schermo.",
             NotchStyle::PixelPerch => "Notch agganciato al bordo alto con pannello rapido espandibile.",
         };
-        let perch_on = on && ns == NotchStyle::PixelPerch;
+        let perch_on = on && !is_classic;
+        let classic_on = on && is_classic;
+        let ts_hint = if !is_classic {
+            "Disponibile con stile Notch Classic."
+        } else {
+            ts_hint
+        };
+        let tp_hint = if !is_classic {
+            "Disponibile con stile Notch Classic."
+        } else {
+            tp_hint
+        };
         let hl = self.config.top_island.perch_header_layout;
         let hl_hint = match hl {
             PerchHeaderLayout::Standard => "Ora e data a sinistra, meteo e icone a destra.",
@@ -544,16 +571,24 @@ impl SettingsWindow {
                     RowDef::Toggle {
                         id: ToggleId::TopShowVolume,
                         title: "Controllo volume",
-                        desc: "Mostra l'icona audio regolabile direttamente con la rotella.",
+                        desc: if is_classic {
+                            "Mostra l'icona audio regolabile direttamente con la rotella."
+                        } else {
+                            "Disponibile con stile Notch Classic (usa la rotella su PixelPerch)."
+                        },
                         value: self.config.top_island.show_volume,
-                        enabled: on,
+                        enabled: classic_on,
                     },
                     RowDef::Toggle {
                         id: ToggleId::TopShowSysMonitor,
                         title: "Monitor risorse (CPU / RAM)",
-                        desc: "Visualizza l'utilizzo in tempo reale di processore e memoria.",
+                        desc: if is_classic {
+                            "Visualizza l'utilizzo in tempo reale di processore e memoria."
+                        } else {
+                            "Disponibile con stile Notch Classic."
+                        },
                         value: self.config.top_island.show_sys_monitor,
-                        enabled: on,
+                        enabled: classic_on,
                     },
                     RowDef::Toggle {
                         id: ToggleId::TopShowWeather,
@@ -572,9 +607,13 @@ impl SettingsWindow {
                     RowDef::Toggle {
                         id: ToggleId::TopShowCollapseBtn,
                         title: "Freccia riduci (^)",
-                        desc: "Permette di richiudere manualmente la Pillola con un click.",
+                        desc: if is_classic {
+                            "Permette di richiudere manualmente la Pillola con un click."
+                        } else {
+                            "Disponibile con stile Notch Classic."
+                        },
                         value: self.config.top_island.show_collapse_btn,
-                        enabled: on,
+                        enabled: classic_on,
                     },
                     RowDef::Toggle {
                         id: ToggleId::TopShowTrayBtn,
@@ -591,7 +630,7 @@ impl SettingsWindow {
                             ("Verticale", ts == TrayExpandStyle::Vertical),
                         ],
                         hint: ts_hint,
-                        enabled: on && self.config.top_island.show_tray_btn,
+                        enabled: classic_on && self.config.top_island.show_tray_btn,
                     },
                     RowDef::Segmented {
                         id: SegId::TopTrayPosition,
@@ -601,14 +640,14 @@ impl SettingsWindow {
                             ("Destra", tp == TrayPosition::Right),
                         ],
                         hint: tp_hint,
-                        enabled: on && self.config.top_island.show_tray_btn,
+                        enabled: classic_on && self.config.top_island.show_tray_btn,
                     },
                 ],
             },
             CardDef {
                 title: "Aspetto e sfondo",
                 rows: vec![
-                    RowDef::Slider { id: SliderId::TopHeight, enabled: on },
+                    RowDef::Slider { id: SliderId::TopHeight, enabled: classic_on },
                     RowDef::Slider { id: SliderId::TopOpacity, enabled: on },
                     RowDef::BgPicker {
                         target: BgTarget::TopIsland,
@@ -650,7 +689,7 @@ impl SettingsWindow {
                             ActionId::TestNotification,
                             "Invia notifica di test",
                             false,
-                            on,
+                            notif_on,
                         )],
                     },
                 ],
@@ -967,6 +1006,26 @@ impl SettingsWindow {
 
         vec![
             CardDef {
+                title: "Gestione attività (Pill Task Manager)",
+                rows: vec![
+                    RowDef::Toggle {
+                        id: ToggleId::TaskMgrInterceptShortcut,
+                        title: "Apri Pill Task Manager con Ctrl+Shift+Esc",
+                        desc: "Solo in memoria: chiudendo PillDock torna subito il Gestione Attività nativo di Windows.",
+                        value: self.config.taskmgr.intercept_ctrl_shift_esc,
+                        enabled: true,
+                    },
+                    RowDef::ActionButtons {
+                        buttons: vec![(
+                            ActionId::OpenTaskMgr,
+                            "Apri Gestione attività",
+                            false,
+                            true,
+                        )],
+                    },
+                ],
+            },
+            CardDef {
                 title: "QuickLook (Anteprima rapida)",
                 rows: vec![RowDef::Toggle {
                     id: ToggleId::QuickLookEnabled,
@@ -1026,6 +1085,13 @@ impl SettingsWindow {
                         title: "Pulsante chiudi (×) sulle card",
                         desc: "Consente di chiudere una finestra direttamente dallo switcher Alt+Tab.",
                         value: self.config.alt_tab.show_close_btn,
+                        enabled: at_on,
+                    },
+                    RowDef::Toggle {
+                        id: ToggleId::AltTabShowAllDesktops,
+                        title: "Mostra finestre di tutti i desktop virtuali",
+                        desc: "Include anche le finestre aperte negli altri workspace di Windows e cambia desktop automaticamente.",
+                        value: self.config.alt_tab.show_all_desktops,
                         enabled: at_on,
                     },
                     RowDef::Segmented {
@@ -1321,8 +1387,15 @@ impl SettingsWindow {
             ToggleId::AltTabShowCloseBtn => {
                 self.config.alt_tab.show_close_btn = !self.config.alt_tab.show_close_btn;
             }
+            ToggleId::AltTabShowAllDesktops => {
+                self.config.alt_tab.show_all_desktops = !self.config.alt_tab.show_all_desktops;
+            }
             ToggleId::QuickLookEnabled => {
                 self.config.quicklook.enabled = !self.config.quicklook.enabled;
+            }
+            ToggleId::TaskMgrInterceptShortcut => {
+                self.config.taskmgr.intercept_ctrl_shift_esc =
+                    !self.config.taskmgr.intercept_ctrl_shift_esc;
             }
             ToggleId::HideNativeTaskbar => {
                 self.config.behavior.hide_native_taskbar =
@@ -1594,6 +1667,11 @@ impl SettingsWindow {
                 self.notify_owner(true);
                 self.render();
             }
+            ActionId::OpenTaskMgr => {
+                self.confirm_reset = false;
+                crate::system::taskmgr_engine::launch_pill_taskmgr();
+                self.render();
+            }
             ActionId::ResetRadial => {
                 self.confirm_reset = false;
                 self.config.radial_menu = RadialMenuConfig::default();
@@ -1622,6 +1700,11 @@ impl SettingsWindow {
                 self.config.sticky_note = StickyNoteConfig::default();
                 self.config.start_menu = StartMenuConfig::default();
                 self.config.alt_tab = AltTabConfig::default();
+                self.config.quicklook = QuickLookConfig::default();
+                self.config.taskmgr = TaskMgrConfig::default();
+                self.dock_bg_edit_right = false;
+                self.top_bg_edit_right = false;
+                self.start_bg_edit_right = false;
                 self.notify_owner(true);
                 self.render();
             }

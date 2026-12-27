@@ -6,9 +6,9 @@ mod render;
 use crate::core::config::{
     AccentColor, AltTabConfig, AltTabStyle, AppearanceConfig, AutoHideMode, BackgroundStyle,
     BehaviorConfig, ClockFormat, DockClickAction, DockConfig, IndicatorStyle, MusicCardConfig,
-    MusicCardCorner, MusicPosition, NotchStyle, PerchHeaderLayout, RadialMenuConfig,
-    StartMenuConfig, StickyNoteConfig, SurfaceMode, ThemePreset, TopIslandConfig, TopIslandMode,
-    TopIslandPosition, TrayExpandStyle, TrayPosition,
+    MusicCardCorner, MusicPosition, NotchStyle, PerchHeaderLayout, QuickLookConfig,
+    RadialMenuConfig, StartMenuConfig, StickyNoteConfig, SurfaceMode, TaskMgrConfig, ThemePreset,
+    TopIslandConfig, TopIslandMode, TopIslandPosition, TrayExpandStyle, TrayPosition,
 };
 use crate::core::layered::{trim_working_set, LayeredSurface};
 use crate::system::windows_tracker::launch_app;
@@ -207,6 +207,7 @@ pub struct SettingsWindow {
     dragging_scrollbar: bool,
     scrollbar_grab_offset: f32,
     hover_target: Option<HitTarget>,
+    cursor_local: Option<(f32, f32)>,
     tracking_mouse: bool,
     confirm_reset: bool,
 
@@ -292,6 +293,7 @@ impl SettingsWindow {
             dragging_scrollbar: false,
             scrollbar_grab_offset: 0.0,
             hover_target: None,
+            cursor_local: None,
             tracking_mouse: false,
             confirm_reset: false,
             dock_bg_edit_right: false,
@@ -336,6 +338,7 @@ impl SettingsWindow {
         self.autostart = is_autostart_enabled();
         self.scroll_y = 0.0;
         self.hover_target = None;
+        self.cursor_local = None;
         self.confirm_reset = false;
         self.dragging_scrollbar = false;
 
@@ -376,6 +379,7 @@ impl SettingsWindow {
             self.active_slider = None;
             self.dragging_scrollbar = false;
             self.hover_target = None;
+            self.cursor_local = None;
             self.confirm_reset = false;
             self.tracking_mouse = false;
             self.surface = None;
@@ -384,6 +388,13 @@ impl SettingsWindow {
     }
 
     pub fn render_now(&mut self) {
+        if self.visible {
+            self.render();
+        }
+    }
+
+    pub fn sync_external_config(&mut self, cfg: &DockConfig) {
+        self.config = cfg.clone();
         if self.visible {
             self.render();
         }
@@ -398,6 +409,7 @@ impl SettingsWindow {
     }
 
     pub(super) fn notify_owner(&self, save: bool) {
+        crate::ui::chrome::set_global_surface_cfg(self.config.appearance.surface_cfg());
         unsafe {
             let _ = PostMessageW(
                 self.owner_hwnd,

@@ -1,6 +1,6 @@
 use crate::core::config::{
-    AccentColor, BackgroundStyle, ClockFormat, PerchHeaderLayout, TopIslandConfig,
-    TopIslandPosition,
+    accent_rgb_key, AccentColor, BackgroundStyle, ClockFormat, PerchHeaderLayout, SurfaceStyleCfg,
+    TopIslandConfig, TopIslandMode, TopIslandPosition,
 };
 use crate::core::icons::IconCache;
 use crate::core::layered::{trim_working_set, LayeredSurface};
@@ -10,7 +10,7 @@ use crate::system::media::MediaState;
 use crate::system::sys_monitor::WeatherData;
 use crate::system::tray_apps::{list_running_tray_apps, terminate_process_by_pid, BgTrayApp};
 use crate::system::windows_tracker::{is_game_active, launch_app};
-use crate::ui::chrome::{draw_surface, SurfaceSpec};
+use crate::ui::chrome::{draw_surface, global_surface_cfg, SurfaceSpec};
 use crate::ui::popups::control_center::{
     read_battery_status, TOP_CMD_MEDIA_NEXT, TOP_CMD_MEDIA_PLAY_PAUSE, TOP_CMD_MEDIA_PREV,
     TOP_CMD_OPEN_SETTINGS, TOP_CMD_TOGGLE_CALENDAR, TOP_CMD_TOGGLE_CC, TOP_CMD_TOGGLE_NOTE,
@@ -130,16 +130,21 @@ pub struct PixelPerchNotch {
     bg_style_end: Option<BackgroundStyle>,
     bg_opacity: f32,
     position: TopIslandPosition,
+    mode: TopIslandMode,
     clock_format: ClockFormat,
     show_seconds: bool,
     show_weather: bool,
     show_battery: bool,
+    show_battery_pct: bool,
+    show_tray_btn: bool,
     show_timer_btn: bool,
     show_live_lyrics: bool,
     scale: f32,
     header_layout: PerchHeaderLayout,
     show_quick_bar: bool,
     accent: AccentColor,
+    accent_rgb_key: u32,
+    surface_cfg: SurfaceStyleCfg,
 
     // Geometry & spring animation
     monitor_rect: RECT,
@@ -236,16 +241,21 @@ impl PixelPerchNotch {
             bg_style_end: None,
             bg_opacity: 0.92,
             position: TopIslandPosition::Center,
+            mode: TopIslandMode::CompactClock,
             clock_format: ClockFormat::Full24h,
             show_seconds: false,
             show_weather: true,
             show_battery: true,
+            show_battery_pct: false,
+            show_tray_btn: true,
             show_timer_btn: true,
             show_live_lyrics: true,
             scale: 1.0,
             header_layout: PerchHeaderLayout::Standard,
             show_quick_bar: true,
             accent: AccentColor::Ice,
+            accent_rgb_key: accent_rgb_key(AccentColor::Ice),
+            surface_cfg: global_surface_cfg(),
             monitor_rect: RECT::default(),
             pos_x: 0,
             pos_y: 0,
@@ -321,13 +331,24 @@ impl PixelPerchNotch {
 
     pub fn show_notification(&mut self, text: String, duration_ms: u64, accent: AccentColor) {
         self.accent = accent;
+        self.accent_rgb_key = accent_rgb_key(accent);
         self.banner = Some(PerchBanner {
             text,
             started: Instant::now(),
             duration_ms: duration_ms.clamp(2000, 12000),
         });
+        if self.target_hidden {
+            self.target_hidden = false;
+            self.show_if_needed();
+        }
         self.ensure_anim_timer();
         if self.visible {
+            self.render();
+        }
+    }
+
+    pub fn dismiss_banner(&mut self) {
+        if self.banner.take().is_some() && self.visible {
             self.render();
         }
     }
@@ -387,6 +408,7 @@ impl PixelPerchNotch {
     pub fn poll(
         &mut self,
         cfg: &TopIslandConfig,
+        hide_delay_ms: u64,
         hide_on_fullscreen: bool,
         muted: bool,
         weather: Option<WeatherData>,
@@ -396,34 +418,48 @@ impl PixelPerchNotch {
     ) {
         self.monitor_rect = monitor_rect;
         let new_scale = cfg.perch_scale.clamp(0.85, 1.30);
+        let new_accent_key = accent_rgb_key(accent);
+        let new_surface_cfg = global_surface_cfg();
         let style_changed = cfg.bg_style != self.bg_style
             || cfg.bg_style_end != self.bg_style_end
             || (cfg.bg_opacity.clamp(0.75, 0.96) - self.bg_opacity).abs() > 0.005
             || cfg.position != self.position
+            || cfg.mode != self.mode
             || cfg.clock_format != self.clock_format
             || cfg.show_seconds != self.show_seconds
             || cfg.show_weather != self.show_weather
             || cfg.show_battery != self.show_battery
+            || cfg.show_battery_pct != self.show_battery_pct
+            || cfg.show_tray_btn != self.show_tray_btn
             || cfg.show_timer_btn != self.show_timer_btn
             || (new_scale - self.scale).abs() > 0.005
             || cfg.perch_header_layout != self.header_layout
             || cfg.perch_show_quick_bar != self.show_quick_bar
-            || accent != self.accent;
+            || new_accent_key != self.accent_rgb_key
+            || new_surface_cfg != self.surface_cfg;
         self.bg_style = cfg.bg_style;
         self.bg_style_end = cfg.bg_style_end;
         self.bg_opacity = cfg.bg_opacity.clamp(0.75, 0.96);
         self.position = cfg.position;
+        self.mode = cfg.mode;
         self.clock_format = cfg.clock_format;
         self.show_seconds = cfg.show_seconds;
         self.show_weather = cfg.show_weather;
         self.show_battery = cfg.show_battery;
+        self.show_battery_pct = cfg.show_battery_pct;
+        self.show_tray_btn = cfg.show_tray_btn;
         self.show_timer_btn = cfg.show_timer_btn;
         self.scale = new_scale;
         self.header_layout = cfg.perch_header_layout;
         self.show_quick_bar = cfg.perch_show_quick_bar;
         self.accent = accent;
+        self.accent_rgb_key = new_accent_key;
+        self.surface_cfg = new_surface_cfg;
         self.muted = muted;
         self.weather = if cfg.show_weather { weather } else { None };
+        if !self.show_quick_bar || !self.show_tray_btn {
+            self.apps_expanded = false;
+        }
 
         if !cfg.enabled {
             self.force_hide();
@@ -438,12 +474,6 @@ impl PixelPerchNotch {
                 self.ensure_anim_timer();
             }
             return;
-        }
-
-        if self.target_hidden {
-            self.target_hidden = false;
-            self.show_if_needed();
-            self.ensure_anim_timer();
         }
 
         // Expire banner if needed
@@ -463,34 +493,74 @@ impl PixelPerchNotch {
         self.clock_str = clk;
         self.date_str = dt;
 
-        // Hover auto-expand / auto-collapse detection
+        // Cursor detection for CompactClock / AlwaysFull / FullAutoHide modes
         let mut pt = POINT::default();
-        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-            let cx = self.anchor_center_x();
-            let half_w = ((self.cur_w * self.scale) * 0.5) as i32 + 10;
-            let over_notch = !self.popup_open
-                && pt.x >= cx - half_w
-                && pt.x <= cx + half_w
-                && pt.y >= self.monitor_rect.top
-                && pt.y <= self.monitor_rect.top + ((self.cur_h * self.scale) as i32) + 8;
-            if over_notch {
-                self.last_hover_at = Some(Instant::now());
-                if !self.target_expanded {
-                    self.target_expanded = true;
-                    self.ensure_anim_timer();
+        let cursor_ok = unsafe { GetCursorPos(&mut pt) }.is_ok();
+        let cx = self.anchor_center_x();
+        let half_w = ((self.cur_w * self.scale) * 0.5) as i32 + 10;
+        let at_top_edge = cursor_ok && pt.y <= self.monitor_rect.top + 6 && (pt.x - cx).abs() <= 180;
+        let over_notch = cursor_ok
+            && !self.popup_open
+            && pt.x >= cx - half_w
+            && pt.x <= cx + half_w
+            && pt.y >= self.monitor_rect.top
+            && pt.y <= self.monitor_rect.top + ((self.cur_h * self.scale) as i32) + 8;
+        if over_notch || at_top_edge {
+            self.last_hover_at = Some(Instant::now());
+        }
+
+        let (want_hidden, want_expanded) = if self.banner.is_some() {
+            (false, false)
+        } else {
+            match self.mode {
+                TopIslandMode::AlwaysFull => (false, !self.popup_open),
+                TopIslandMode::FullAutoHide => {
+                    let delay = hide_delay_ms.clamp(800, 3000) as u128;
+                    let keep_alive = self
+                        .last_hover_at
+                        .map(|t| t.elapsed().as_millis() < delay)
+                        .unwrap_or(false);
+                    if self.popup_open {
+                        (false, false)
+                    } else if at_top_edge || (self.visible && over_notch) || keep_alive {
+                        (false, true)
+                    } else {
+                        (true, false)
+                    }
                 }
-            } else if self.target_expanded {
-                let elapsed = self
-                    .last_hover_at
-                    .map(|t| t.elapsed().as_millis())
-                    .unwrap_or(999);
-                if elapsed > 260 {
-                    self.target_expanded = false;
-                    self.apps_expanded = false;
-                    self.hovered = None;
-                    self.ensure_anim_timer();
+                TopIslandMode::CompactClock => {
+                    if over_notch {
+                        (false, true)
+                    } else if self.target_expanded {
+                        let elapsed = self
+                            .last_hover_at
+                            .map(|t| t.elapsed().as_millis())
+                            .unwrap_or(999);
+                        (false, elapsed <= 260)
+                    } else {
+                        (false, false)
+                    }
                 }
             }
+        };
+
+        if want_hidden != self.target_hidden {
+            self.target_hidden = want_hidden;
+            if !want_hidden {
+                self.show_if_needed();
+            }
+            self.ensure_anim_timer();
+        }
+        if want_expanded != self.target_expanded {
+            self.target_expanded = want_expanded;
+            if !want_expanded {
+                self.apps_expanded = false;
+                self.hovered = None;
+            }
+            self.ensure_anim_timer();
+        }
+        if want_hidden && !self.visible {
+            return;
         }
 
         // Keep gentle equalizer animating while music is playing & notch is compact
@@ -740,21 +810,27 @@ impl PixelPerchNotch {
             bottom: btn_cy + 15.0,
         };
 
-        // 7 quick action pills (including `App` drawer for background apps)
+        // 7 quick action pills (or 6 evenly spaced when App/Tray button is hidden)
         let actions_y = if self.media.is_some() { 100.0 } else { 42.0 };
         let pad_x = 14.0;
         let gap = 5.0;
-        let avail = w - pad_x * 2.0 - gap * 6.0;
-        let aw = avail / 7.0;
+        let visible_count = if self.show_tray_btn { 7 } else { 6 };
+        let avail = w - pad_x * 2.0 - gap * (visible_count as f32 - 1.0);
+        let aw = avail / (visible_count as f32);
         let mut actions = [D2D_RECT_F::default(); 7];
+        let mut vis_slot = 0usize;
         for (i, slot) in actions.iter_mut().enumerate() {
-            let x = ox + pad_x + (i as f32) * (aw + gap);
+            if i == 5 && !self.show_tray_btn {
+                continue;
+            }
+            let x = ox + pad_x + (vis_slot as f32) * (aw + gap);
             *slot = D2D_RECT_F {
                 left: x,
                 top: oy + actions_y,
                 right: x + aw,
                 bottom: oy + actions_y + 32.0,
             };
+            vis_slot += 1;
         }
 
         (hdr_date, hdr_weather, hdr_timer, prev, play, next, actions)
@@ -793,6 +869,9 @@ impl PixelPerchNotch {
         }
         if self.show_quick_bar {
             for (i, r) in actions.iter().enumerate() {
+                if i == 5 && !self.show_tray_btn {
+                    continue;
+                }
                 if in_r(*r) {
                     return Some(PerchHit::Action(i));
                 }
@@ -1281,7 +1360,13 @@ impl PixelPerchNotch {
                     // Compact battery badge (right for Standard/Centered, left for Reversed)
                     if self.show_battery {
                         if let Ok(mb) = &c_muted {
-                            let b_str = format!("{}%", self.battery_pct);
+                            let b_str = if self.show_battery_pct {
+                                format!("{}%", self.battery_pct)
+                            } else if self.charging {
+                                "⚡".to_string()
+                            } else {
+                                "▮".to_string()
+                            };
                             let bw: Vec<u16> = OsStr::new(&b_str).encode_wide().collect();
                             let b_rect = if self.header_layout == PerchHeaderLayout::Reversed {
                                 D2D_RECT_F { left: ox + 8.0, top: oy, right: ox + 40.0, bottom: oy + COMPACT_H }
@@ -1327,7 +1412,11 @@ impl PixelPerchNotch {
 
                 // Row 1: Date/Clock | Weather | Timer | Battery (positioned per header_layout)
                 if let Ok(wb) = &white_b {
-                    let dt_str = format!("{}  ·  {}", self.date_str, self.clock_str);
+                    let dt_str = if self.clock_format == ClockFormat::TimeOnly24h {
+                        self.clock_str.clone()
+                    } else {
+                        format!("{}  ·  {}", self.date_str, self.clock_str)
+                    };
                     let wide: Vec<u16> = OsStr::new(&dt_str).encode_wide().collect();
                     let dt_fmt = match self.header_layout {
                         PerchHeaderLayout::Standard => &self.title_fmt,
@@ -1375,11 +1464,17 @@ impl PixelPerchNotch {
                 }
                 if self.show_battery {
                     if let Ok(mb) = &muted_b {
-                        let bat = format!(
-                            "{}{}%",
-                            if self.charging { "⚡ " } else { "" },
-                            self.battery_pct
-                        );
+                        let bat = if self.show_battery_pct {
+                            format!(
+                                "{}{}%",
+                                if self.charging { "⚡ " } else { "" },
+                                self.battery_pct
+                            )
+                        } else if self.charging {
+                            "⚡ Carica".to_string()
+                        } else {
+                            "▮ Batt.".to_string()
+                        };
                         let wide: Vec<u16> = OsStr::new(&bat).encode_wide().collect();
                         let (b_rect, b_fmt) = if self.header_layout == PerchHeaderLayout::Reversed {
                             (
@@ -1563,6 +1658,9 @@ impl PixelPerchNotch {
                         "Opzioni",
                     ];
                     for (i, (r, lbl)) in actions.iter().zip(labels.iter()).enumerate() {
+                        if i == 5 && !self.show_tray_btn {
+                            continue;
+                        }
                         let is_hov = self.hovered == Some(PerchHit::Action(i));
                         let is_active_apps = i == 5 && self.apps_expanded;
                         let bg = if is_active_apps {

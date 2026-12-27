@@ -98,7 +98,7 @@ impl DockApp {
             };
 
             // 1-2. Unified Surface Material (Classic / Frosted / LiquidGlass + shadows + specular rim)
-            let dock_cursor_local = self.cursor_glow_x.map(|gx| (gx, oy + ph * 0.5));
+            let dock_cursor_local = self.cursor_glow_x.map(|gx| (ox + gx, oy + ph * 0.5));
             let dock_screen_rect = RECT {
                 left: wx + ox.round() as i32,
                 top: wy + oy.round() as i32,
@@ -237,7 +237,8 @@ impl DockApp {
                         },
                     };
                     if let Ok(wb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                        let tilted = self.start_mag_tilt.abs() > 0.08;
+                        let tilted = self.config.appearance.magnification_enabled
+                            && self.start_mag_tilt.abs() > 0.08;
                         if tilted {
                             let rad = self.start_mag_tilt.to_radians();
                             let (sin_a, cos_a) = rad.sin_cos();
@@ -494,7 +495,10 @@ impl DockApp {
                         &mut self.icon_cache,
                         item,
                     ) {
-                        if !is_this_dragged && mag_tilt.abs() > 0.08 {
+                        if !is_this_dragged
+                            && self.config.appearance.magnification_enabled
+                            && mag_tilt.abs() > 0.08
+                        {
                             let rad = mag_tilt.to_radians();
                             let (sin_a, cos_a) = rad.sin_cos();
                             let rot = Matrix3x2 {

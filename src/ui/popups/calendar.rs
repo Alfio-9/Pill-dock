@@ -202,6 +202,22 @@ impl CalendarWindow {
         self.visible
     }
 
+    pub fn update_theme(
+        &mut self,
+        accent: AccentColor,
+        bg_style: BackgroundStyle,
+        bg_style_end: Option<BackgroundStyle>,
+        bg_opacity: f32,
+    ) {
+        self.accent = accent;
+        self.bg_style = bg_style;
+        self.bg_style_end = bg_style_end;
+        self.bg_opacity = bg_opacity;
+        if self.visible {
+            self.render();
+        }
+    }
+
     pub fn toggle(
         &mut self,
         anchor_cx: i32,

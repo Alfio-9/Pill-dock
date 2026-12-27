@@ -20,15 +20,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetClassNameW, PostMessageW, WindowFromPoint, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
+
+pub const WM_OPEN_TASKMGR: u32 = WM_APP + 80;
 
 static HOOK_DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_RADIAL_ENABLED: AtomicBool = AtomicBool::new(false);
 static HOOK_INTERCEPT_WIN: AtomicBool = AtomicBool::new(false);
 static HOOK_ALT_TAB_ENABLED: AtomicBool = AtomicBool::new(false);
 static HOOK_QUICKLOOK_ENABLED: AtomicBool = AtomicBool::new(false);
+static HOOK_TASKMGR_ENABLED: AtomicBool = AtomicBool::new(false);
 static HOOK_GAME_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SUPPRESS_NEXT_RBUTTONUP: AtomicBool = AtomicBool::new(false);
 static WIN_KEY_DOWN: AtomicBool = AtomicBool::new(false);
@@ -48,11 +51,17 @@ pub fn sync_flags(
     intercept_win: bool,
     alt_tab_enabled: bool,
     quicklook_enabled: bool,
+    taskmgr_enabled: bool,
 ) {
     HOOK_RADIAL_ENABLED.store(radial_enabled, Ordering::Relaxed);
     HOOK_INTERCEPT_WIN.store(intercept_win, Ordering::Relaxed);
     HOOK_ALT_TAB_ENABLED.store(alt_tab_enabled, Ordering::Relaxed);
     HOOK_QUICKLOOK_ENABLED.store(quicklook_enabled, Ordering::Relaxed);
+    HOOK_TASKMGR_ENABLED.store(taskmgr_enabled, Ordering::Relaxed);
+    if !intercept_win {
+        WIN_KEY_DOWN.store(false, Ordering::Relaxed);
+        WIN_COMBO_USED.store(false, Ordering::Relaxed);
+    }
     if !alt_tab_enabled {
         ALT_TAB_OPEN.store(false, Ordering::Release);
     }
@@ -141,6 +150,26 @@ pub unsafe extern "system" fn win_key_hook(
         let injected = (kbd.flags.0 & 0x10) != 0;
         let msg = wparam.0 as u32;
         let vk = kbd.vkCode as u16;
+
+        // 0. In-memory Ctrl+Shift+Esc interception for standalone Pill Task Manager
+        //    (Zero Registry/IFEO: stopping pill-dock immediately restores native Task Manager)
+        if !injected
+            && HOOK_TASKMGR_ENABLED.load(Ordering::Relaxed)
+            && !HOOK_GAME_ACTIVE.load(Ordering::Relaxed)
+            && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+            && vk == VK_ESCAPE.0
+        {
+            let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            let alt = (kbd.flags.0 & 0x20) != 0
+                || (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+            let win = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+            if ctrl && shift && !alt && !win {
+                let _ = PostMessageW(dock_hwnd, WM_OPEN_TASKMGR, WPARAM(0), LPARAM(0));
+                return LRESULT(1);
+            }
+        }
 
         // 1. Alt+Tab Glass Switcher interception (also captures injected Alt+Tab from
         //    Windows 11 Precision Touchpad 3-finger horizontal swipes; skipped in games)

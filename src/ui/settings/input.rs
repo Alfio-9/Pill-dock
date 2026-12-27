@@ -288,7 +288,16 @@ impl SettingsWindow {
         } else {
             self.hit_test_hover(x as f32, y as f32)
         };
-        if next_edges != self.hover_resize_edges || next_hover != self.hover_target {
+        let prev_cursor = self.cursor_local;
+        self.cursor_local = Some((x as f32, y as f32));
+        let scfg = crate::ui::chrome::global_surface_cfg();
+        let specular_moved = scfg.mode == SurfaceMode::LiquidGlass
+            && scfg.cursor_specular
+            && prev_cursor
+                .map(|(px, py)| (px - x as f32).abs() + (py - y as f32).abs() >= 4.0)
+                .unwrap_or(true);
+        if next_edges != self.hover_resize_edges || next_hover != self.hover_target || specular_moved
+        {
             self.hover_resize_edges = next_edges;
             self.hover_target = next_hover;
             self.on_set_cursor();
@@ -298,7 +307,8 @@ impl SettingsWindow {
 
     pub(super) fn on_mouse_leave(&mut self) {
         self.tracking_mouse = false;
-        if self.hover_target.is_some() || self.hover_resize_edges != 0 {
+        let had_cursor = self.cursor_local.take().is_some();
+        if self.hover_target.is_some() || self.hover_resize_edges != 0 || had_cursor {
             self.hover_target = None;
             self.hover_resize_edges = 0;
             self.render();

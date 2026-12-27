@@ -63,6 +63,23 @@ pub fn get_xy_lparam(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
+/// Activates `hwnd`, automatically switching Windows Virtual Desktops when
+/// `on_current_desktop` is `false` (handles Win32, minimized, and UWP windows).
+pub fn activate_window_cross_desktop(hwnd: HWND, on_current_desktop: bool) {
+    if on_current_desktop {
+        activate_window(hwnd);
+        return;
+    }
+    unsafe {
+        // Trigger native Windows Virtual Desktop switch first so explorer transitions cleanly
+        SwitchToThisWindow(hwnd, true);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        activate_window(hwnd);
+    }
+}
+
 /// Reliably restores, raises in Z-order, and activates `hwnd`, even when called
 /// from a background/overlay process or targeting a maximized/fullscreen window.
 pub fn activate_window(hwnd: HWND) {

@@ -1,13 +1,13 @@
 use crate::core::config::{AccentColor, AltTabConfig, AltTabStyle, BackgroundStyle};
 use crate::core::icons::IconCache;
 use crate::core::layered::trim_working_set;
-use crate::core::win_utils::{activate_window, BusyGuard};
-use crate::system::windows_tracker::{enumerate_running_windows, RunningWindow};
+use crate::core::win_utils::{activate_window_cross_desktop, BusyGuard};
+use crate::system::windows_tracker::{enumerate_running_windows_ex, RunningWindow};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::core::w;
+use windows::core::{w, GUID};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -37,10 +37,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, IsIconic, KillTimer, LoadCursorW,
     PostMessageW, RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_HAND, LWA_COLORKEY,
-    SC_CLOSE, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_HAND, LWA_ALPHA,
+    LWA_COLORKEY, SC_CLOSE, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_SYSCOMMAND, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// Magic chroma-key color (`RGB(1, 1, 1)`) made 100% transparent by `LWA_COLORKEY`
@@ -68,6 +68,7 @@ static ALT_TAB_BUSY: AtomicBool = AtomicBool::new(false);
 struct SwitchCard {
     win: RunningWindow,
     is_minimized: bool,
+    desktop_badge: Option<String>,
     thumb_id: isize,
     rect: RECT,
     close_rect: D2D_RECT_F,
@@ -298,9 +299,15 @@ impl AltTabWindow {
         self.monitor_rect = monitor_rect;
 
         if !self.visible {
-            let mut running = enumerate_running_windows(ignore_hwnds);
-            // Always place the currently focused window at index 0 so Alt+Tab (index 1)
-            // reliably selects the OTHER window even when topmost/fullscreen windows reorder Z-order.
+            let mut running =
+                enumerate_running_windows_ex(ignore_hwnds, cfg.show_all_desktops);
+            // Order: current-desktop windows first (focused at index 0), then other virtual desktops.
+            if cfg.show_all_desktops {
+                let (mut curr, others): (Vec<_>, Vec<_>) =
+                    running.into_iter().partition(|w| w.on_current_desktop);
+                curr.extend(others);
+                running = curr;
+            }
             if let Some(fg_idx) = running.iter().position(|w| w.is_focused) {
                 if fg_idx > 0 {
                     let fg_win = running.remove(fg_idx);
@@ -423,10 +430,13 @@ impl AltTabWindow {
         if !self.visible {
             return;
         }
-        let target = self.cards.get(self.selected).map(|c| c.win.hwnd);
+        let target = self
+            .cards
+            .get(self.selected)
+            .map(|c| (c.win.hwnd, c.win.on_current_desktop));
         self.hide();
-        if let Some(hwnd) = target {
-            activate_window(hwnd);
+        if let Some((hwnd, on_current_desktop)) = target {
+            activate_window_cross_desktop(hwnd, on_current_desktop);
         }
     }
 
@@ -500,11 +510,13 @@ impl AltTabWindow {
             }
         }
 
-        for w in running {
+        let badges = assign_desktop_labels(&running);
+        for (w, desktop_badge) in running.into_iter().zip(badges.into_iter()) {
             let is_minimized = unsafe { IsIconic(w.hwnd).as_bool() };
             self.cards.push(SwitchCard {
                 win: w,
                 is_minimized,
+                desktop_badge,
                 thumb_id: 0,
                 rect: RECT::default(),
                 close_rect: D2D_RECT_F::default(),
@@ -650,12 +662,13 @@ impl AltTabWindow {
         let y = self.monitor_rect.top + (mon_h - self.height) / 2;
 
         unsafe {
-            // Keep outer container 100% transparent via chroma-key and remove DWM outer border
+            // Keep outer container 100% transparent via chroma-key and apply user-configured opacity
+            let win_alpha = (self.bg_opacity.clamp(0.65, 0.98) * 255.0).round() as u8;
             let _ = SetLayeredWindowAttributes(
                 self.hwnd,
                 COLORREF(CHROMA_KEY_COLORREF),
-                255,
-                LWA_COLORKEY,
+                win_alpha,
+                LWA_COLORKEY | LWA_ALPHA,
             );
             let no_border = COLORREF(DWMWA_COLOR_NONE_VAL);
             let _ = DwmSetWindowAttribute(
@@ -700,6 +713,11 @@ impl AltTabWindow {
         let order = self.sorted_draw_indices();
         unsafe {
             for i in order {
+                // Minimized windows on another desktop rarely have a valid DWM live surface;
+                // let them fall back cleanly to the centered app icon + status label.
+                if !self.cards[i].win.on_current_desktop && self.cards[i].is_minimized {
+                    continue;
+                }
                 if let Ok(tid) = DwmRegisterThumbnail(self.hwnd, self.cards[i].win.hwnd) {
                     let src = DwmQueryThumbnailSourceSize(tid).unwrap_or(SIZE { cx: 0, cy: 0 });
                     if src.cx > 0 && src.cy > 0 {
@@ -737,7 +755,13 @@ impl AltTabWindow {
         let pad = if style == AltTabStyle::Grid { 8 } else { 6 };
         let top_inset = match style {
             AltTabStyle::Grid => HEADER_H + 2,
-            AltTabStyle::Panorama | AltTabStyle::Helix => 6,
+            AltTabStyle::Panorama | AltTabStyle::Helix => {
+                if card.desktop_badge.is_some() {
+                    28
+                } else {
+                    6
+                }
+            }
         };
         let avail_l = card.rect.left + pad;
         let avail_t = card.rect.top + top_inset;
@@ -1032,7 +1056,13 @@ impl AltTabWindow {
                 let key = card.win.exe_path.to_lowercase();
                 let top_inset = match self.style {
                     AltTabStyle::Grid => HEADER_H,
-                    AltTabStyle::Panorama | AltTabStyle::Helix => 6,
+                    AltTabStyle::Panorama | AltTabStyle::Helix => {
+                        if card.desktop_badge.is_some() {
+                            28
+                        } else {
+                            6
+                        }
+                    }
                 };
 
                 // Fallback icon when DWM live preview is off or window is minimized
@@ -1095,11 +1125,73 @@ impl AltTabWindow {
                         );
                         title_left = ix + 22.0;
                     }
-                    let title_right = if self.show_close_btn {
+                    let mut title_right = if self.show_close_btn {
                         card.close_rect.left - 6.0
                     } else {
                         card.rect.right as f32 - 10.0
                     };
+                    if let Some(badge) = &card.desktop_badge {
+                        let badge_w =
+                            (badge.chars().count() as f32 * 6.0 + 14.0).clamp(64.0, 96.0);
+                        let badge_r = D2D_RECT_F {
+                            left: (title_right - badge_w).max(title_left + 32.0),
+                            top: card.rect.top as f32 + 7.0,
+                            right: title_right,
+                            bottom: card.rect.top as f32 + HEADER_H as f32 - 7.0,
+                        };
+                        if badge_r.right - badge_r.left >= 52.0 {
+                            if let Ok(bg_b) = rt.CreateSolidColorBrush(
+                                &D2D1_COLOR_F {
+                                    r: ar,
+                                    g: ag,
+                                    b: ab,
+                                    a: 0.24 * op,
+                                },
+                                None,
+                            ) {
+                                rt.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: badge_r,
+                                        radiusX: 7.0,
+                                        radiusY: 7.0,
+                                    },
+                                    &bg_b,
+                                );
+                            }
+                            if let Ok(bd_b) = rt.CreateSolidColorBrush(
+                                &D2D1_COLOR_F {
+                                    r: ar,
+                                    g: ag,
+                                    b: ab,
+                                    a: 0.55 * op,
+                                },
+                                None,
+                            ) {
+                                rt.DrawRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: badge_r,
+                                        radiusX: 7.0,
+                                        radiusY: 7.0,
+                                    },
+                                    &bd_b,
+                                    0.9,
+                                    None,
+                                );
+                            }
+                            if let Ok(tb) = &text_b {
+                                let bw: Vec<u16> = OsStr::new(badge).encode_wide().collect();
+                                rt.DrawText(
+                                    &bw,
+                                    &self.hint_fmt,
+                                    &badge_r,
+                                    tb,
+                                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                    DWRITE_MEASURING_MODE_NATURAL,
+                                );
+                            }
+                            title_right = badge_r.left - 6.0;
+                        }
+                    }
                     if let Ok(tb) = &text_b {
                         let wide: Vec<u16> = OsStr::new(&card.win.title).encode_wide().collect();
                         rt.DrawText(
@@ -1115,6 +1207,47 @@ impl AltTabWindow {
                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
                             DWRITE_MEASURING_MODE_NATURAL,
                         );
+                    }
+                } else if let Some(badge) = &card.desktop_badge {
+                    // Panorama / Helix: compact badge in the reserved top strip above the DWM thumbnail
+                    let badge_w = (badge.chars().count() as f32 * 6.0 + 16.0).clamp(68.0, 108.0);
+                    let badge_r = D2D_RECT_F {
+                        left: card.rect.left as f32 + 8.0,
+                        top: card.rect.top as f32 + 5.0,
+                        right: (card.rect.left as f32 + 8.0 + badge_w)
+                            .min(card.rect.right as f32 - 30.0),
+                        bottom: card.rect.top as f32 + 23.0,
+                    };
+                    if badge_r.right - badge_r.left >= 48.0 {
+                        if let Ok(bg_b) = rt.CreateSolidColorBrush(
+                            &D2D1_COLOR_F {
+                                r: ar,
+                                g: ag,
+                                b: ab,
+                                a: 0.24 * op,
+                            },
+                            None,
+                        ) {
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: badge_r,
+                                    radiusX: 7.0,
+                                    radiusY: 7.0,
+                                },
+                                &bg_b,
+                            );
+                        }
+                        if let Ok(tb) = &text_b {
+                            let bw: Vec<u16> = OsStr::new(badge).encode_wide().collect();
+                            rt.DrawText(
+                                &bw,
+                                &self.hint_fmt,
+                                &badge_r,
+                                tb,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                        }
                     }
                 }
 
@@ -1160,7 +1293,11 @@ impl AltTabWindow {
             // Grid already displays icon + title inside every card header, just like Windows 11!)
             if self.style != AltTabStyle::Grid {
                 if let Some(sel_card) = self.cards.get(self.selected) {
-                    let title_text = truncate_str(&sel_card.win.title, 44);
+                    let base_title = truncate_str(&sel_card.win.title, 40);
+                    let title_text = match &sel_card.desktop_badge {
+                        Some(badge) => format!("{}  ·  {}", base_title, badge),
+                        None => base_title,
+                    };
                     let key = sel_card.win.exe_path.to_lowercase();
                     let approx_w =
                         (title_text.chars().count() as f32 * 7.6 + 52.0).clamp(160.0, fw - 48.0);
@@ -1408,5 +1545,85 @@ unsafe extern "system" fn alt_tab_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Assigns concise workspace badges for windows belonging to other Virtual Desktops:
+/// - `None` for windows on the current desktop
+/// - `"Altro desktop"` when all cross-desktop windows come from a single other desktop
+/// - `"Desktop 2"`, `"Desktop 3"`, ... when multiple distinct other desktop GUIDs are present
+fn assign_desktop_labels(windows: &[RunningWindow]) -> Vec<Option<String>> {
+    let mut distinct_guids: Vec<GUID> = Vec::new();
+    for w in windows {
+        if !w.on_current_desktop {
+            if let Some(g) = w.desktop_id {
+                if !distinct_guids.contains(&g) {
+                    distinct_guids.push(g);
+                }
+            }
+        }
+    }
+    let multi = distinct_guids.len() > 1;
+    windows
+        .iter()
+        .map(|w| {
+            if w.on_current_desktop {
+                None
+            } else if multi {
+                let idx = w
+                    .desktop_id
+                    .and_then(|g| distinct_guids.iter().position(|x| *x == g))
+                    .map(|p| p + 2)
+                    .unwrap_or(2);
+                Some(format!("Desktop {}", idx))
+            } else {
+                Some("Altro desktop".to_string())
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_win(on_current: bool, id: Option<u32>) -> RunningWindow {
+        RunningWindow {
+            hwnd: HWND(std::ptr::null_mut()),
+            title: "App".to_string(),
+            exe_path: "app.exe".to_string(),
+            is_focused: false,
+            on_current_desktop: on_current,
+            desktop_id: id.map(|v| GUID::from_u128(v as u128)),
+        }
+    }
+
+    #[test]
+    fn assign_desktop_labels_handles_single_and_multiple_other_desktops() {
+        let single = vec![mk_win(true, None), mk_win(false, Some(10)), mk_win(false, Some(10))];
+        assert_eq!(
+            assign_desktop_labels(&single),
+            vec![
+                None,
+                Some("Altro desktop".to_string()),
+                Some("Altro desktop".to_string()),
+            ]
+        );
+
+        let multi = vec![
+            mk_win(true, None),
+            mk_win(false, Some(10)),
+            mk_win(false, Some(20)),
+            mk_win(false, Some(10)),
+        ];
+        assert_eq!(
+            assign_desktop_labels(&multi),
+            vec![
+                None,
+                Some("Desktop 2".to_string()),
+                Some("Desktop 3".to_string()),
+                Some("Desktop 2".to_string()),
+            ]
+        );
     }
 }

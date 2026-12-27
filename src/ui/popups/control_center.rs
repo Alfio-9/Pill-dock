@@ -1,10 +1,10 @@
 use crate::system::audio_mixer::{
     list_audio_sessions, set_app_volume, toggle_app_mute, AppAudioSession,
 };
-use crate::core::config::{AccentColor, BackgroundStyle};
+use crate::core::config::{AccentColor, BackgroundStyle, SurfaceMode};
 use crate::core::layered::{build_fluid_pill_geometry, trim_working_set, LayeredSurface};
 use crate::core::win_utils::primary_monitor_rect;
-use crate::ui::chrome::{draw_surface, SurfaceSpec};
+use crate::ui::chrome::{draw_surface, global_surface_cfg, SurfaceSpec};
 use crate::system::net_bt::{
     list_bluetooth_devices, list_wifi_networks, query_airplane_mode, query_connected_ssid,
     query_ethernet_status, query_radio_states, set_radio_enabled, wifi_connect, wifi_disconnect,
@@ -66,6 +66,7 @@ pub const TOP_CMD_GCAL_LINK: usize = 16;
 pub const TOP_CMD_GCAL_REFRESH: usize = 17;
 pub const TOP_CMD_GCAL_MUTATE: usize = 18;
 pub const TOP_CMD_GCAL_OAUTH_LOGIN: usize = 19;
+pub const TOP_CMD_OPEN_TASKMGR: usize = 20;
 
 const TIMER_CC_FLUID: usize = 1;
 const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
@@ -142,6 +143,7 @@ pub struct ControlCenterWindow {
     power_mode: PowerMode,
 
     active_slider: Option<ActiveSlider>,
+    cursor_local: Option<(f32, f32)>,
     fluid_energy: f32,
     pop_scale: f32,
     pop_vel: f32,
@@ -211,6 +213,7 @@ impl ControlCenterWindow {
             charging: false,
             power_mode: PowerMode::Balanced,
             active_slider: None,
+            cursor_local: None,
             fluid_energy: 0.0,
             pop_scale: 1.0,
             pop_vel: 0.0,
@@ -252,6 +255,22 @@ impl ControlCenterWindow {
 
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    pub fn update_theme(
+        &mut self,
+        accent: AccentColor,
+        bg_style: BackgroundStyle,
+        bg_style_end: Option<BackgroundStyle>,
+        bg_opacity: f32,
+    ) {
+        self.accent = accent;
+        self.bg_style = bg_style;
+        self.bg_style_end = bg_style_end;
+        self.bg_opacity = bg_opacity;
+        if self.visible {
+            self.render();
+        }
     }
 
     pub fn toggle(
@@ -341,6 +360,7 @@ impl ControlCenterWindow {
             self.visible = false;
             self.page = ControlPage::Main;
             self.active_slider = None;
+            self.cursor_local = None;
             self.wifi_networks.clear();
             self.bt_devices.clear();
             self.audio_sessions.clear();
@@ -875,9 +895,21 @@ impl ControlCenterWindow {
         }
     }
 
-    fn on_mouse_move(&mut self, x: i32) {
+    fn on_mouse_move(&mut self, x: i32, y: i32) {
         if let Some(s) = self.active_slider {
             self.apply_slider(s, x as f32);
+            return;
+        }
+        let prev_cur = self.cursor_local;
+        self.cursor_local = Some((x as f32, y as f32));
+        let scfg = global_surface_cfg();
+        if scfg.mode == SurfaceMode::LiquidGlass
+            && scfg.cursor_specular
+            && prev_cur
+                .map(|(px, py)| (px - x as f32).abs() + (py - y as f32).abs() >= 4.0)
+                .unwrap_or(true)
+        {
+            self.render();
         }
     }
 
@@ -972,7 +1004,7 @@ impl ControlCenterWindow {
                     bg_style_end: self.bg_style_end,
                     opacity: cc_alpha,
                     accent_rgb: self.accent.rgb(),
-                    cursor_local: None,
+                    cursor_local: self.cursor_local,
                     flush_top: false,
                     draw_shadow: true,
                 },
@@ -2585,7 +2617,8 @@ unsafe extern "system" fn cc_wnd_proc(
         }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            cc.on_mouse_move(x);
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            cc.on_mouse_move(x, y);
             LRESULT(0)
         }
         WM_LBUTTONUP => {

@@ -1,17 +1,17 @@
-use crate::core::config::AccentColor;
+use crate::core::config::{AccentColor, BackgroundStyle};
 use crate::core::layered::{build_fluid_pill_geometry, trim_working_set, LayeredSurface};
+use crate::core::win_utils::primary_monitor_rect;
+use crate::ui::chrome::{draw_surface, SurfaceSpec};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::time::Instant;
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP,
-    D2D_POINT_2F, D2D_RECT_F,
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1DCRenderTarget, ID2D1Factory, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -67,6 +67,9 @@ pub struct OsdWindow {
 
     kind: OsdKind,
     accent: AccentColor,
+    bg_style: BackgroundStyle,
+    bg_style_end: Option<BackgroundStyle>,
+    bg_opacity: f32,
     target_level: f32,  // 0.0..1.0
     display_level: f32, // smoothly animated 0.0..1.0
     muted: bool,
@@ -115,6 +118,9 @@ impl OsdWindow {
             last_bright: None,
             kind: OsdKind::Volume,
             accent: AccentColor::Ice,
+            bg_style: BackgroundStyle::Obsidian,
+            bg_style_end: None,
+            bg_opacity: 0.92,
             target_level: 0.0,
             display_level: 0.0,
             muted: false,
@@ -335,7 +341,23 @@ impl OsdWindow {
         self.ensure_anim_timer();
     }
 
-    fn hide(&mut self) {
+    pub fn set_theme(
+        &mut self,
+        bg_style: BackgroundStyle,
+        bg_style_end: Option<BackgroundStyle>,
+        bg_opacity: f32,
+        accent: AccentColor,
+    ) {
+        self.bg_style = bg_style;
+        self.bg_style_end = bg_style_end;
+        self.bg_opacity = bg_opacity.clamp(0.75, 0.96);
+        self.accent = accent;
+        if self.visible {
+            self.render();
+        }
+    }
+
+    pub fn hide(&mut self) {
         self.stop_anim_timer();
         if self.visible {
             unsafe {
@@ -449,34 +471,7 @@ impl OsdWindow {
                 a: 0.0,
             }));
 
-            // 1. Soft shadow
-            for (spread, y_off, alpha) in [(4.0, 3.0, 0.14), (2.0, 2.0, 0.24)] {
-                if let Ok(sh) = rt.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: alpha,
-                    },
-                    None,
-                ) {
-                    let sh_h = ph + spread * 2.0;
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: ox - spread,
-                                top: oy - spread + y_off,
-                                right: ox + pw + spread,
-                                bottom: oy + ph + spread + y_off,
-                            },
-                            radiusX: sh_h * 0.5,
-                            radiusY: sh_h * 0.5,
-                        },
-                        &sh,
-                    );
-                }
-            }
-
+            // 1-3. Unified Surface Material (Classic / Frosted / LiquidGlass + fluid pill)
             let pill_rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: ox + 0.5,
@@ -487,82 +482,29 @@ impl OsdWindow {
                 radiusX: radius - 0.5,
                 radiusY: radius - 0.5,
             };
-
-            // 2. Dark obsidian smoked-glass gradient
-            let bg_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: 0.095,
-                        g: 0.102,
-                        b: 0.118,
-                        a: 0.92,
+            draw_surface(
+                rt,
+                Some(&self.d2d_factory),
+                &SurfaceSpec {
+                    rect: pill_rr.rect,
+                    radius: pill_rr.radiusX,
+                    screen_rect: RECT {
+                        left: self.pos_x + ox.round() as i32,
+                        top: self.pos_y + oy.round() as i32,
+                        right: self.pos_x + (ox + pw).round() as i32,
+                        bottom: self.pos_y + (oy + ph).round() as i32,
                     },
+                    monitor_rect: primary_monitor_rect(),
+                    bg_style: self.bg_style,
+                    bg_style_end: self.bg_style_end,
+                    opacity: (self.bg_opacity + 0.04).clamp(0.78, 0.96),
+                    accent_rgb: self.accent.rgb(),
+                    cursor_local: None,
+                    flush_top: false,
+                    draw_shadow: true,
                 },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: 0.042,
-                        g: 0.045,
-                        b: 0.056,
-                        a: 0.96,
-                    },
-                },
-            ];
-            if let Ok(sc) =
-                rt.CreateGradientStopCollection(&bg_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            {
-                let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                    endPoint: D2D_POINT_2F { x: 0.0, y: oy + ph },
-                };
-                if let Ok(bg) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                    if let Some(fg) = &fluid_geo {
-                        rt.FillGeometry(fg, &bg, None);
-                    } else {
-                        rt.FillRoundedRectangle(&pill_rr, &bg);
-                    }
-                }
-            }
-
-            // 3. Top-lit 1px specular border
-            let border_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.24 + 0.16 * self.fluid_energy.min(1.0),
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.07,
-                    },
-                },
-            ];
-            if let Ok(sc) = rt.CreateGradientStopCollection(
-                &border_stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            ) {
-                let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                    endPoint: D2D_POINT_2F { x: 0.0, y: oy + ph },
-                };
-                if let Ok(bb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                    if let Some(fg) = &fluid_geo {
-                        rt.DrawGeometry(fg, &bb, 1.25, None);
-                    } else {
-                        rt.DrawRoundedRectangle(&pill_rr, &bb, 1.1, None);
-                    }
-                }
-            }
+                fluid_geo.as_ref(),
+            );
 
             // 4. Vector icon on left (Speaker or Sun)
             let icon_b = rt.CreateSolidColorBrush(

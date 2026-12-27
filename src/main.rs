@@ -1,10 +1,6 @@
 #![windows_subsystem = "windows"]
 
-mod core;
-mod system;
-mod ui;
-
-use ui::dock::DockApp;
+use pill_dock_core::ui::dock::DockApp;
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};

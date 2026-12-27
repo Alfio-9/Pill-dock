@@ -21,6 +21,16 @@ pub fn get_wallpaper_accent_rgb() -> (f32, f32, f32) {
     (r, g, b)
 }
 
+/// Returns a packed `0x00RRGGBB` key for the resolved RGB of an `AccentColor`.
+/// Unlike enum equality, this changes whenever the dynamic Material You wallpaper accent updates.
+pub fn accent_rgb_key(accent: AccentColor) -> u32 {
+    let (r, g, b) = accent.rgb();
+    let ri = (r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let gi = (g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let bi = (b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (ri << 16) | (gi << 8) | bi
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PinnedApp {
     pub name: String,
@@ -417,30 +427,43 @@ impl ThemePreset {
     }
 
     pub fn apply(self, cfg: &mut DockConfig) {
+        cfg.appearance.bg_style_end = None;
+        cfg.top_island.bg_style_end = None;
+        cfg.start_menu.bg_style_end = None;
+        cfg.appearance.wallpaper_accent_enabled = false;
         match self {
             ThemePreset::ObsidianMinimal => {
                 cfg.appearance.bg_style = BackgroundStyle::Obsidian;
+                cfg.appearance.surface_mode = SurfaceMode::Classic;
                 cfg.appearance.bg_opacity = 0.90;
                 cfg.appearance.accent_color = AccentColor::Ice;
                 cfg.appearance.border_aurora = false;
                 cfg.top_island.bg_style = BackgroundStyle::Obsidian;
                 cfg.top_island.bg_opacity = 0.90;
+                cfg.start_menu.bg_style = BackgroundStyle::Obsidian;
+                cfg.start_menu.bg_opacity = 0.92;
             }
             ThemePreset::IceNord => {
                 cfg.appearance.bg_style = BackgroundStyle::IceBlue;
+                cfg.appearance.surface_mode = SurfaceMode::Classic;
                 cfg.appearance.bg_opacity = 0.86;
                 cfg.appearance.accent_color = AccentColor::Blue;
                 cfg.appearance.border_aurora = false;
                 cfg.top_island.bg_style = BackgroundStyle::IceBlue;
                 cfg.top_island.bg_opacity = 0.86;
+                cfg.start_menu.bg_style = BackgroundStyle::IceBlue;
+                cfg.start_menu.bg_opacity = 0.88;
             }
             ThemePreset::NeonViolet => {
                 cfg.appearance.bg_style = BackgroundStyle::Midnight;
+                cfg.appearance.surface_mode = SurfaceMode::Classic;
                 cfg.appearance.bg_opacity = 0.90;
                 cfg.appearance.accent_color = AccentColor::Violet;
                 cfg.appearance.border_aurora = true;
                 cfg.top_island.bg_style = BackgroundStyle::Midnight;
                 cfg.top_island.bg_opacity = 0.90;
+                cfg.start_menu.bg_style = BackgroundStyle::Midnight;
+                cfg.start_menu.bg_opacity = 0.92;
             }
             ThemePreset::LiquidGlass => {
                 cfg.appearance.bg_style = BackgroundStyle::LiquidGlass;
@@ -450,6 +473,52 @@ impl ThemePreset {
                 cfg.appearance.border_aurora = false;
                 cfg.top_island.bg_style = BackgroundStyle::LiquidGlass;
                 cfg.top_island.bg_opacity = 0.82;
+                cfg.start_menu.bg_style = BackgroundStyle::LiquidGlass;
+                cfg.start_menu.bg_opacity = 0.84;
+            }
+        }
+    }
+
+    pub fn matches(self, cfg: &DockConfig) -> bool {
+        if cfg.appearance.wallpaper_accent_enabled
+            || cfg.appearance.bg_style_end.is_some()
+            || cfg.top_island.bg_style_end.is_some()
+            || cfg.start_menu.bg_style_end.is_some()
+        {
+            return false;
+        }
+        match self {
+            ThemePreset::ObsidianMinimal => {
+                cfg.appearance.bg_style == BackgroundStyle::Obsidian
+                    && cfg.appearance.surface_mode == SurfaceMode::Classic
+                    && cfg.appearance.accent_color == AccentColor::Ice
+                    && !cfg.appearance.border_aurora
+                    && cfg.top_island.bg_style == BackgroundStyle::Obsidian
+                    && cfg.start_menu.bg_style == BackgroundStyle::Obsidian
+            }
+            ThemePreset::IceNord => {
+                cfg.appearance.bg_style == BackgroundStyle::IceBlue
+                    && cfg.appearance.surface_mode == SurfaceMode::Classic
+                    && cfg.appearance.accent_color == AccentColor::Blue
+                    && !cfg.appearance.border_aurora
+                    && cfg.top_island.bg_style == BackgroundStyle::IceBlue
+                    && cfg.start_menu.bg_style == BackgroundStyle::IceBlue
+            }
+            ThemePreset::NeonViolet => {
+                cfg.appearance.bg_style == BackgroundStyle::Midnight
+                    && cfg.appearance.surface_mode == SurfaceMode::Classic
+                    && cfg.appearance.accent_color == AccentColor::Violet
+                    && cfg.appearance.border_aurora
+                    && cfg.top_island.bg_style == BackgroundStyle::Midnight
+                    && cfg.start_menu.bg_style == BackgroundStyle::Midnight
+            }
+            ThemePreset::LiquidGlass => {
+                cfg.appearance.bg_style == BackgroundStyle::LiquidGlass
+                    && cfg.appearance.surface_mode == SurfaceMode::LiquidGlass
+                    && cfg.appearance.accent_color == AccentColor::Ice
+                    && !cfg.appearance.border_aurora
+                    && cfg.top_island.bg_style == BackgroundStyle::LiquidGlass
+                    && cfg.start_menu.bg_style == BackgroundStyle::LiquidGlass
             }
         }
     }
@@ -1138,6 +1207,8 @@ pub struct AltTabConfig {
     pub live_previews: bool,
     #[serde(default = "default_true")]
     pub show_close_btn: bool,
+    #[serde(default)]
+    pub show_all_desktops: bool,
     #[serde(default = "default_alt_tab_cols")]
     pub max_columns: usize,
     #[serde(default = "default_alt_tab_card_w")]
@@ -1157,6 +1228,7 @@ impl Default for AltTabConfig {
             style: AltTabStyle::Panorama,
             live_previews: true,
             show_close_btn: true,
+            show_all_desktops: false,
             max_columns: default_alt_tab_cols(),
             card_width: default_alt_tab_card_w(),
             bg_opacity: default_alt_tab_opacity(),
@@ -1175,6 +1247,20 @@ pub struct QuickLookConfig {
 impl Default for QuickLookConfig {
     fn default() -> Self {
         Self { enabled: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskMgrConfig {
+    #[serde(default = "default_true")]
+    pub intercept_ctrl_shift_esc: bool,
+}
+
+impl Default for TaskMgrConfig {
+    fn default() -> Self {
+        Self {
+            intercept_ctrl_shift_esc: true,
+        }
     }
 }
 
@@ -1198,6 +1284,8 @@ pub struct DockConfig {
     pub alt_tab: AltTabConfig,
     #[serde(default)]
     pub quicklook: QuickLookConfig,
+    #[serde(default)]
+    pub taskmgr: TaskMgrConfig,
     #[serde(default)]
     pub pinned: Vec<PinnedApp>,
 }
@@ -1403,6 +1491,7 @@ impl DockConfig {
             start_menu: StartMenuConfig::default(),
             alt_tab: AltTabConfig::default(),
             quicklook: QuickLookConfig::default(),
+            taskmgr: TaskMgrConfig::default(),
             pinned,
         }
     }
@@ -1494,5 +1583,61 @@ mod tests {
         let parsed: StartMenuConfig = serde_json::from_str("{}").unwrap();
         assert!(parsed.hide_system_utilities);
         assert!(parsed.hidden_apps.is_empty());
+    }
+
+    #[test]
+    fn taskmgr_config_defaults_to_enabled_for_legacy_json() {
+        let parsed: DockConfig = serde_json::from_str("{}").unwrap();
+        assert!(parsed.taskmgr.intercept_ctrl_shift_esc);
+
+        let disabled: TaskMgrConfig =
+            serde_json::from_str(r#"{"intercept_ctrl_shift_esc":false}"#).unwrap();
+        assert!(!disabled.intercept_ctrl_shift_esc);
+    }
+
+    #[test]
+    fn alt_tab_config_defaults_show_all_desktops_to_false() {
+        let parsed: AltTabConfig = serde_json::from_str("{}").unwrap();
+        assert!(!parsed.show_all_desktops);
+
+        let enabled: AltTabConfig = serde_json::from_str(r#"{"show_all_desktops":true}"#).unwrap();
+        assert!(enabled.show_all_desktops);
+    }
+
+    #[test]
+    fn theme_preset_switches_cleanly_including_start_surface_and_wallpaper_override() {
+        let mut cfg = DockConfig {
+            appearance: AppearanceConfig::default(),
+            behavior: BehaviorConfig::default(),
+            top_island: TopIslandConfig::default(),
+            radial_menu: RadialMenuConfig::default(),
+            music_card: MusicCardConfig::default(),
+            sticky_note: StickyNoteConfig::default(),
+            start_menu: StartMenuConfig::default(),
+            alt_tab: AltTabConfig::default(),
+            quicklook: QuickLookConfig::default(),
+            taskmgr: TaskMgrConfig::default(),
+            pinned: Vec::new(),
+        };
+        cfg.appearance.wallpaper_accent_enabled = true;
+        cfg.appearance.bg_style_end = Some(BackgroundStyle::Crimson);
+        cfg.top_island.bg_style_end = Some(BackgroundStyle::Amber);
+        cfg.start_menu.bg_style_end = Some(BackgroundStyle::Sakura);
+
+        ThemePreset::LiquidGlass.apply(&mut cfg);
+        assert!(ThemePreset::LiquidGlass.matches(&cfg));
+        assert_eq!(cfg.appearance.surface_mode, SurfaceMode::LiquidGlass);
+        assert_eq!(cfg.start_menu.bg_style, BackgroundStyle::LiquidGlass);
+        assert!(!cfg.appearance.wallpaper_accent_enabled);
+        assert!(cfg.appearance.bg_style_end.is_none());
+        assert!(cfg.top_island.bg_style_end.is_none());
+        assert!(cfg.start_menu.bg_style_end.is_none());
+
+        ThemePreset::NeonViolet.apply(&mut cfg);
+        assert!(ThemePreset::NeonViolet.matches(&cfg));
+        assert!(!ThemePreset::LiquidGlass.matches(&cfg));
+        assert_eq!(cfg.appearance.surface_mode, SurfaceMode::Classic);
+        assert_eq!(cfg.start_menu.bg_style, BackgroundStyle::Midnight);
+        assert!(cfg.appearance.border_aurora);
     }
 }

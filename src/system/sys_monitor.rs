@@ -107,24 +107,34 @@ fn ft_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
+/// Computes `(rx_bytes, tx_bytes)` transferred across interfaces using 32-bit wrapping
+/// subtraction so 4 GiB counter wrap-arounds never cause throughput to drop to 0.
+pub fn compute_net_rx_tx_delta(
+    prev: &HashMap<u32, (u32, u32)>,
+    curr: &HashMap<u32, (u32, u32)>,
+) -> (u64, u64) {
+    let mut rx: u64 = 0;
+    let mut tx: u64 = 0;
+    for (idx, &(in_oct, out_oct)) in curr {
+        if let Some(&(prev_in, prev_out)) = prev.get(idx) {
+            rx = rx.saturating_add(in_oct.wrapping_sub(prev_in) as u64);
+            tx = tx.saturating_add(out_oct.wrapping_sub(prev_out) as u64);
+        }
+    }
+    (rx, tx)
+}
+
 /// Computes total transferred bytes across interfaces using 32-bit wrapping subtraction
 /// so 4 GiB counter wrap-arounds never cause throughput to drop to 0.
 pub(crate) fn compute_net_delta(
     prev: &HashMap<u32, (u32, u32)>,
     curr: &HashMap<u32, (u32, u32)>,
 ) -> u64 {
-    let mut total: u64 = 0;
-    for (idx, &(in_oct, out_oct)) in curr {
-        if let Some(&(prev_in, prev_out)) = prev.get(idx) {
-            total = total
-                .saturating_add(in_oct.wrapping_sub(prev_in) as u64)
-                .saturating_add(out_oct.wrapping_sub(prev_out) as u64);
-        }
-    }
-    total
+    let (rx, tx) = compute_net_rx_tx_delta(prev, curr);
+    rx.saturating_add(tx)
 }
 
-fn read_net_counters() -> HashMap<u32, (u32, u32)> {
+pub fn read_net_counters() -> HashMap<u32, (u32, u32)> {
     unsafe {
         let mut size: u32 = 0;
         let _ = GetIfTable(None, &mut size, false);

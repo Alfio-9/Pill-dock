@@ -21,15 +21,17 @@ use crate::core::config::{
 use crate::core::hooks::{
     clear_dock_hwnd, desktop_mouse_hook, is_game_active as is_hook_game_active, set_dock_hwnd,
     set_game_active as set_hook_game_active, sync_flags as sync_hook_flags_atomic, win_key_hook,
+    WM_OPEN_TASKMGR,
 };
 use crate::core::win_utils::{
     dismiss_native_alt_tab, get_xy_lparam, primary_monitor_rect, read_clipboard_text,
     send_win_combo, BusyGuard,
 };
+use crate::system::taskmgr_engine::launch_pill_taskmgr;
 use crate::ui::popups::control_center::{
     ControlCenterWindow, TOP_CMD_GCAL_LINK, TOP_CMD_GCAL_MUTATE, TOP_CMD_GCAL_OAUTH_LOGIN,
     TOP_CMD_GCAL_REFRESH, TOP_CMD_MEDIA_NEXT, TOP_CMD_MEDIA_PLAY_PAUSE, TOP_CMD_MEDIA_PREV,
-    TOP_CMD_OPEN_LAUNCHER, TOP_CMD_OPEN_SETTINGS, TOP_CMD_REFRESH_WEATHER,
+    TOP_CMD_OPEN_LAUNCHER, TOP_CMD_OPEN_SETTINGS, TOP_CMD_OPEN_TASKMGR, TOP_CMD_REFRESH_WEATHER,
     TOP_CMD_SET_WEATHER_CITY, TOP_CMD_TOGGLE_CALENDAR, TOP_CMD_TOGGLE_CC, TOP_CMD_TOGGLE_MUTE,
     TOP_CMD_TOGGLE_NOTE, TOP_CMD_TOGGLE_TIMER, TOP_CMD_TOGGLE_WEATHER, TOP_CMD_VOL_DOWN,
     TOP_CMD_VOL_UP, WM_TOP_ISLAND_CMD,
@@ -569,6 +571,24 @@ impl DockApp {
             set_dock_hwnd(hwnd);
             app.sync_hook_flags();
             set_global_surface_cfg(app.config.appearance.surface_cfg());
+            let init_accent = app.config.appearance.effective_accent();
+            if let Some(mc) = &mut app.music_card {
+                mc.set_theme(
+                    app.config.appearance.bg_style,
+                    app.config.appearance.bg_style_end,
+                    app.config.appearance.bg_opacity,
+                    init_accent,
+                    app.monitor_rect,
+                );
+            }
+            if let Some(osd) = &mut app.osd {
+                osd.set_theme(
+                    app.config.top_island.bg_style,
+                    app.config.top_island.bg_style_end,
+                    app.config.top_island.bg_opacity,
+                    init_accent,
+                );
+            }
             let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
             let h1 = SetWinEventHook(
                 EVENT_OBJECT_LOCATIONCHANGE,
@@ -1327,12 +1347,454 @@ impl DockApp {
 }
 
 impl DockApp {
+    pub(super) fn sync_settings_window(&mut self) {
+        if let Some(st) = &mut self.settings {
+            st.sync_external_config(&self.config);
+        }
+    }
+
+    pub(super) fn refresh_all_module_themes(&mut self) {
+        let accent = self.config.appearance.effective_accent();
+        let mon = self.monitor_rect;
+        let ignore = self.ignore_hwnds();
+        let muted = self.osd.as_ref().map(|o| o.is_muted()).unwrap_or(false);
+        let top_bg = self.config.top_island.bg_style;
+        let top_bg_end = self.config.top_island.bg_style_end;
+        let top_op = self.config.top_island.bg_opacity;
+        let dock_top_y =
+            mon.bottom - self.pill_height - self.config.appearance.bottom_margin - 14;
+
+        if let Some(mc) = &mut self.music_card {
+            mc.set_theme(
+                self.config.appearance.bg_style,
+                self.config.appearance.bg_style_end,
+                self.config.appearance.bg_opacity,
+                accent,
+                mon,
+            );
+        }
+        if let Some(osd) = &mut self.osd {
+            osd.set_theme(top_bg, top_bg_end, top_op, accent);
+        }
+        if let Some(ql) = &mut self.quicklook {
+            ql.update_theme(top_bg, top_bg_end, top_op.max(0.86), accent);
+        }
+        if let Some(sm) = &mut self.start_menu {
+            sm.sync_from_config(
+                &self.config.start_menu,
+                accent,
+                &self.config.pinned,
+                dock_top_y,
+                mon,
+            );
+        }
+        if let Some(cc) = &mut self.control_center {
+            cc.update_theme(accent, top_bg, top_bg_end, top_op);
+        }
+        if let Some(cal) = &mut self.calendar {
+            cal.update_theme(accent, top_bg, top_bg_end, top_op);
+        }
+        if let Some(wp) = &mut self.weather_popup {
+            wp.update_theme(accent, top_bg, top_bg_end, top_op);
+        }
+        if let Some(tp) = &mut self.timer_popup {
+            tp.update_theme_and_cfg(
+                accent,
+                top_bg,
+                top_bg_end,
+                top_op,
+                self.config.top_island.timer_presets,
+                self.config.top_island.timer_sound,
+            );
+        }
+        if self.config.top_island.enabled {
+            match self.config.top_island.notch_style {
+                NotchStyle::Classic => {
+                    if let Some(ti) = &mut self.top_island {
+                        ti.poll(
+                            &self.config.top_island,
+                            accent,
+                            self.config.behavior.hide_delay_ms,
+                            self.config.behavior.hide_on_fullscreen,
+                            self.config.appearance.island_events_enabled,
+                            muted,
+                            &ignore,
+                            mon,
+                        );
+                    }
+                }
+                NotchStyle::PixelPerch => {
+                    let weather_now = self
+                        .top_island
+                        .as_ref()
+                        .and_then(|ti| ti.current_weather());
+                    if let Some(pp) = &mut self.pixel_perch {
+                        pp.poll(
+                            &self.config.top_island,
+                            self.config.behavior.hide_delay_ms,
+                            self.config.behavior.hide_on_fullscreen,
+                            muted,
+                            weather_now,
+                            accent,
+                            &ignore,
+                            mon,
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(sn) = &mut self.sticky_note {
+            sn.sync(
+                &self.config.sticky_note,
+                accent,
+                top_bg,
+                top_bg_end,
+                self.config.behavior.hide_on_fullscreen,
+                &ignore,
+                mon,
+            );
+        }
+        if let Some(wb) = &mut self.window_border {
+            wb.update(
+                self.config.appearance.active_window_border,
+                accent,
+                self.config.appearance.border_thickness,
+                self.config.appearance.border_glow,
+                self.config.appearance.border_aurora,
+                &ignore,
+                mon,
+            );
+        }
+        self.render();
+        if let Some(st) = &mut self.settings {
+            st.render_now();
+        }
+    }
+
+    pub(super) fn apply_live_config(&mut self, prev: &DockConfig, save: bool) {
+        self.monitor_rect = primary_monitor_rect();
+        set_global_surface_cfg(self.config.appearance.surface_cfg());
+        self.wallpaper_watcher.poll(
+            self.config.appearance.wallpaper_accent_enabled,
+            self.config.appearance.wallpaper_accent_auto_refresh,
+            self.config.appearance.wallpaper_accent_boost,
+        );
+        self.taskbar_guard
+            .set_hidden(self.config.behavior.hide_native_taskbar);
+        self.sync_hook_flags();
+
+        let ignore = self.ignore_hwnds();
+        let mon = self.monitor_rect;
+        let accent = self.config.appearance.effective_accent();
+        let muted = self.osd.as_ref().map(|o| o.is_muted()).unwrap_or(false);
+        let game_on = self.config.behavior.hide_on_fullscreen && is_game_active(&ignore, mon);
+        set_hook_game_active(game_on);
+
+        // 1. Dock interaction flags (immediate cleanup when toggled OFF)
+        if !self.config.appearance.hover_preview_enabled {
+            self.preview.hide();
+        }
+        if !self.config.appearance.magnification_enabled {
+            self.start_mag_scale = 1.0;
+            self.start_mag_tilt = 0.0;
+            for s in &mut self.mag_scales {
+                *s = 1.0;
+            }
+            for t in &mut self.mag_tilts {
+                *t = 0.0;
+            }
+        }
+        if !self.config.appearance.bounce_enabled {
+            for b in &mut self.bounce_anim {
+                *b = 0.0;
+            }
+        }
+
+        // 2. Audio Visualizer (immediately flush frozen viz state when turned OFF)
+        self.audio_viz
+            .set_enabled(self.config.appearance.audio_visualizer_enabled);
+        let viz_intensity = self.config.appearance.audio_visualizer_intensity;
+        if !self.config.appearance.audio_visualizer_enabled {
+            self.viz_snap = AudioVizSnapshot::default();
+            if let Some(mc) = &mut self.music_card {
+                mc.update_viz(self.viz_snap, viz_intensity);
+            }
+        } else if let Some(mc) = &mut self.music_card {
+            mc.update_viz(self.viz_snap, viz_intensity);
+        }
+
+        // 3. Music Pill & Floating Music Card (including OFF -> ON in Floating mode!)
+        let corner_center = |corner: MusicCardCorner, m: RECT| -> (i32, i32) {
+            match corner {
+                MusicCardCorner::TopLeft => (m.left + 138, m.top + 186),
+                MusicCardCorner::TopRight => (m.right - 138, m.top + 186),
+                MusicCardCorner::BottomLeft => (m.left + 138, m.bottom - 200),
+                MusicCardCorner::BottomRight => (m.right - 138, m.bottom - 200),
+            }
+        };
+
+        if !self.config.appearance.show_music_pill {
+            self.media_state = None;
+            self.art_bitmap = None;
+            if let Some(mc) = &mut self.music_card {
+                mc.redock();
+                mc.update_media(None, mon);
+            }
+            self.config.music_card.detached = false;
+        } else {
+            if self.media_state.is_none() {
+                self.media_state = self.media.snapshot();
+            }
+            if self.config.music_card.position != MusicPosition::Floating {
+                if let Some(mc) = &mut self.music_card {
+                    mc.redock();
+                }
+                self.config.music_card.detached = false;
+            } else {
+                let need_detach = !prev.appearance.show_music_pill
+                    || prev.music_card.position != MusicPosition::Floating
+                    || prev.music_card.corner != self.config.music_card.corner
+                    || !self.is_music_detached();
+                if need_detach {
+                    let (cx, cy) = corner_center(self.config.music_card.corner, mon);
+                    let media = self.media_state.clone();
+                    if let Some(mc) = &mut self.music_card {
+                        mc.detach_at(cx, cy, mon, media, false);
+                        self.config.music_card.detached = true;
+                        self.config.music_card.x = Some(mc.pos_x);
+                        self.config.music_card.y = Some(mc.pos_y);
+                    }
+                }
+            }
+        }
+
+        // 4. Live Lyrics sync across TopIsland, PixelPerch, and MusicCard
+        let want_top_lyrics =
+            self.config.top_island.enabled && self.config.top_island.show_live_lyrics;
+        let want_card_lyrics =
+            self.config.appearance.show_music_pill && self.config.appearance.music_card_lyrics;
+        let is_playing = self
+            .media_state
+            .as_ref()
+            .map(|m| m.is_playing)
+            .unwrap_or(false);
+        let lyric_snap = if want_top_lyrics || want_card_lyrics {
+            self.lyrics.resolve(self.media_state.as_ref())
+        } else {
+            None
+        };
+        if let Some(mc) = &mut self.music_card {
+            mc.set_theme(
+                self.config.appearance.bg_style,
+                self.config.appearance.bg_style_end,
+                self.config.appearance.bg_opacity,
+                accent,
+                mon,
+            );
+            mc.update_lyrics(want_card_lyrics, lyric_snap.as_ref());
+        }
+
+        // 5. Top Island / PixelPerch dispatch (never wake Classic when PixelPerch is selected!)
+        if !self.config.top_island.enabled {
+            if let Some(ti) = &mut self.top_island {
+                ti.force_hide();
+            }
+            if let Some(pp) = &mut self.pixel_perch {
+                pp.force_hide();
+            }
+            if let Some(cc) = &mut self.control_center {
+                cc.hide();
+            }
+            if let Some(cal) = &mut self.calendar {
+                cal.hide();
+            }
+            if let Some(wp) = &mut self.weather_popup {
+                wp.hide();
+            }
+            if let Some(tp) = &mut self.timer_popup {
+                tp.hide();
+            }
+        } else {
+            if !self.config.top_island.show_weather {
+                if let Some(wp) = &mut self.weather_popup {
+                    wp.hide();
+                }
+            }
+            match self.config.top_island.notch_style {
+                NotchStyle::Classic => {
+                    if let Some(pp) = &mut self.pixel_perch {
+                        pp.force_hide();
+                    }
+                    if let Some(ti) = &mut self.top_island {
+                        if !self.config.top_island.show_win_notifications {
+                            ti.dismiss_win_notification();
+                        }
+                        ti.set_live_lyrics(want_top_lyrics, is_playing, lyric_snap.as_ref(), accent);
+                        ti.poll(
+                            &self.config.top_island,
+                            accent,
+                            self.config.behavior.hide_delay_ms,
+                            self.config.behavior.hide_on_fullscreen,
+                            self.config.appearance.island_events_enabled,
+                            muted,
+                            &ignore,
+                            mon,
+                        );
+                    }
+                }
+                NotchStyle::PixelPerch => {
+                    let weather_now = if let Some(ti) = &mut self.top_island {
+                        ti.force_hide();
+                        if self.config.top_island.show_weather {
+                            ti.poll_weather_only(true, &self.config.top_island.weather_city);
+                            ti.current_weather()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(pp) = &mut self.pixel_perch {
+                        if !self.config.top_island.show_win_notifications
+                            && !self.config.appearance.island_events_enabled
+                        {
+                            pp.dismiss_banner();
+                        }
+                        pp.set_media_and_lyrics(
+                            self.media_state.clone(),
+                            lyric_snap.as_ref(),
+                            want_top_lyrics,
+                        );
+                        pp.poll(
+                            &self.config.top_island,
+                            self.config.behavior.hide_delay_ms,
+                            self.config.behavior.hide_on_fullscreen,
+                            muted,
+                            weather_now,
+                            accent,
+                            &ignore,
+                            mon,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 6. Start Menu, Popups, Tools & Hooks cleanup
+        let top_bg = self.config.top_island.bg_style;
+        let top_bg_end = self.config.top_island.bg_style_end;
+        let top_op = self.config.top_island.bg_opacity;
+        let dock_top_y =
+            mon.bottom - self.pill_height - self.config.appearance.bottom_margin - 14;
+
+        if let Some(sm) = &mut self.start_menu {
+            if !self.config.start_menu.use_custom_start {
+                sm.hide();
+            } else {
+                sm.sync_from_config(
+                    &self.config.start_menu,
+                    accent,
+                    &self.config.pinned,
+                    dock_top_y,
+                    mon,
+                );
+            }
+        }
+        if let Some(rm) = &mut self.radial_menu {
+            if !self.config.radial_menu.enabled {
+                rm.hide();
+            }
+        }
+        if !self.config.alt_tab.enabled {
+            self.touchpad.reset();
+            if let Some(at) = &mut self.alt_tab {
+                at.cancel();
+            }
+        }
+        if let Some(ql) = &mut self.quicklook {
+            if !self.config.quicklook.enabled {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_QUICKLOOK_REFRESH);
+                }
+                ql.hide();
+            } else {
+                ql.update_theme(top_bg, top_bg_end, top_op.max(0.86), accent);
+            }
+        }
+        if let Some(osd) = &mut self.osd {
+            osd.set_theme(top_bg, top_bg_end, top_op, accent);
+            if !self.config.appearance.show_osd {
+                osd.hide();
+            }
+        }
+        if let Some(cc) = &mut self.control_center {
+            cc.update_theme(accent, top_bg, top_bg_end, top_op);
+        }
+        if let Some(cal) = &mut self.calendar {
+            cal.update_theme(accent, top_bg, top_bg_end, top_op);
+        }
+        if let Some(wp) = &mut self.weather_popup {
+            wp.update_theme(accent, top_bg, top_bg_end, top_op);
+        }
+        if let Some(tp) = &mut self.timer_popup {
+            tp.update_theme_and_cfg(
+                accent,
+                top_bg,
+                top_bg_end,
+                top_op,
+                self.config.top_island.timer_presets,
+                self.config.top_island.timer_sound,
+            );
+        }
+        if let Some(sn) = &mut self.sticky_note {
+            sn.sync(
+                &self.config.sticky_note,
+                accent,
+                top_bg,
+                top_bg_end,
+                self.config.behavior.hide_on_fullscreen,
+                &ignore,
+                mon,
+            );
+        }
+        if let Some(wb) = &mut self.window_border {
+            wb.update(
+                self.config.appearance.active_window_border,
+                accent,
+                self.config.appearance.border_thickness,
+                self.config.appearance.border_glow,
+                self.config.appearance.border_aurora,
+                &ignore,
+                mon,
+            );
+        }
+        if let Some(fd) = &mut self.focus_dimmer {
+            fd.update(
+                self.config.appearance.focus_dimmer_enabled,
+                self.config.appearance.focus_dimmer_opacity,
+                &ignore,
+                mon,
+            );
+        }
+
+        if save {
+            let _ = self.config.save();
+        }
+        self.compute_layout();
+        self.update_auto_hide_state();
+        self.render();
+        if let Some(st) = &mut self.settings {
+            st.render_now();
+        }
+    }
+
     fn sync_hook_flags(&self) {
         sync_hook_flags_atomic(
             self.config.radial_menu.enabled,
             self.config.start_menu.use_custom_start && self.config.start_menu.intercept_win_key,
             self.config.alt_tab.enabled,
             self.config.quicklook.enabled,
+            self.config.taskmgr.intercept_ctrl_shift_esc,
         );
     }
 

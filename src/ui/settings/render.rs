@@ -166,7 +166,7 @@ impl SettingsWindow {
                     bg_style_end: self.config.top_island.bg_style_end,
                     opacity: 0.96,
                     accent_rgb: (ar, ag, ab),
-                    cursor_local: None,
+                    cursor_local: self.cursor_local,
                     flush_top: false,
                     draw_shadow: true,
                 },

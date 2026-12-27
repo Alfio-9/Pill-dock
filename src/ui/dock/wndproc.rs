@@ -103,7 +103,8 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                         app.config.appearance.wallpaper_accent_auto_refresh,
                         app.config.appearance.wallpaper_accent_boost,
                     ) {
-                        app.render();
+                        crate::ui::chrome::invalidate_wallpaper_backdrop();
+                        app.refresh_all_module_themes();
                     }
                     let accent = app.config.appearance.effective_accent();
                     let ignore = app.ignore_hwnds();
@@ -190,31 +191,40 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                             app.ensure_anim_timer();
                         }
                     }
-                    // Poll Google Calendar (prefer two-way OAuth API v3 when connected, fallback to .ics)
-                    let api_status = app.gcal_api.status();
-                    if app.gcal_api.is_connected() {
-                        app.gcal_api.poll();
-                    } else {
-                        app.gcal.poll(&app.config.top_island.google_calendar_ics_url);
-                    }
-                    if let Some(cal) = &mut app.calendar {
-                        if cal.is_visible() {
-                            let evs = if app.gcal_api.is_connected() {
-                                app.gcal_api.snapshot()
-                            } else {
-                                app.gcal.snapshot()
-                            };
-                            cal.update_events(
-                                evs,
-                                !app.config.top_island.google_calendar_ics_url.trim().is_empty(),
-                                api_status,
-                            );
+                    // Poll Google Calendar only when Top Island or Calendar popup is active
+                    let cal_visible = app
+                        .calendar
+                        .as_ref()
+                        .map(|c| c.is_visible())
+                        .unwrap_or(false);
+                    if app.config.top_island.enabled || cal_visible {
+                        let api_status = app.gcal_api.status();
+                        if app.gcal_api.is_connected() {
+                            app.gcal_api.poll();
+                        } else {
+                            app.gcal.poll(&app.config.top_island.google_calendar_ics_url);
+                        }
+                        if let Some(cal) = &mut app.calendar {
+                            if cal.is_visible() {
+                                let evs = if app.gcal_api.is_connected() {
+                                    app.gcal_api.snapshot()
+                                } else {
+                                    app.gcal.snapshot()
+                                };
+                                cal.update_events(
+                                    evs,
+                                    !app.config.top_island.google_calendar_ics_url.trim().is_empty(),
+                                    api_status,
+                                );
+                            }
                         }
                     }
 
-                    // Resolve Live Lyrics using smoothly interpolated SMTC playback position
-                    let want_top_lyrics = app.config.top_island.show_live_lyrics;
-                    let want_card_lyrics = app.config.appearance.music_card_lyrics;
+                    // Resolve Live Lyrics only when at least one active surface needs them
+                    let want_top_lyrics =
+                        app.config.top_island.enabled && app.config.top_island.show_live_lyrics;
+                    let want_card_lyrics = app.config.appearance.show_music_pill
+                        && app.config.appearance.music_card_lyrics;
                     let is_playing = app
                         .media_state
                         .as_ref()
@@ -228,73 +238,99 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                     if let Some(mc) = &mut app.music_card {
                         mc.update_lyrics(want_card_lyrics, lyric_snap.as_ref());
                     }
-                    match app.config.top_island.notch_style {
-                        NotchStyle::Classic => {
-                            if let Some(pp) = &mut app.pixel_perch {
-                                pp.force_hide();
-                            }
-                            if let Some(ti) = &mut app.top_island {
-                                ti.set_cc_open(cc_open);
-                                ti.set_live_lyrics(
-                                    want_top_lyrics,
-                                    is_playing,
-                                    lyric_snap.as_ref(),
-                                    accent,
-                                );
-                                if let Some(tsnap) = timer_snap {
-                                    ti.set_timer_state(tsnap, timer_finished, accent);
+                    if !app.config.top_island.enabled {
+                        if let Some(ti) = &mut app.top_island {
+                            ti.force_hide();
+                        }
+                        if let Some(pp) = &mut app.pixel_perch {
+                            pp.force_hide();
+                        }
+                    } else {
+                        match app.config.top_island.notch_style {
+                            NotchStyle::Classic => {
+                                if let Some(pp) = &mut app.pixel_perch {
+                                    pp.force_hide();
                                 }
-                                ti.poll(
-                                    &app.config.top_island,
-                                    app.config.behavior.hide_delay_ms,
-                                    app.config.behavior.hide_on_fullscreen,
-                                    app.config.appearance.island_events_enabled,
-                                    muted,
-                                    &ignore,
-                                    mon,
-                                );
-                                if let Some(wp) = &mut app.weather_popup {
-                                    if wp.is_visible() {
-                                        wp.update_data(ti.current_weather());
+                                if let Some(ti) = &mut app.top_island {
+                                    ti.set_cc_open(cc_open);
+                                    ti.set_live_lyrics(
+                                        want_top_lyrics,
+                                        is_playing,
+                                        lyric_snap.as_ref(),
+                                        accent,
+                                    );
+                                    if let Some(tsnap) = timer_snap {
+                                        ti.set_timer_state(tsnap, timer_finished, accent);
+                                    }
+                                    ti.poll(
+                                        &app.config.top_island,
+                                        accent,
+                                        app.config.behavior.hide_delay_ms,
+                                        app.config.behavior.hide_on_fullscreen,
+                                        app.config.appearance.island_events_enabled,
+                                        muted,
+                                        &ignore,
+                                        mon,
+                                    );
+                                    if let Some(wp) = &mut app.weather_popup {
+                                        if wp.is_visible() {
+                                            wp.update_data(ti.current_weather());
+                                        }
                                     }
                                 }
                             }
-                        }
-                        NotchStyle::PixelPerch => {
-                            let weather_now = if let Some(ti) = &mut app.top_island {
-                                ti.force_hide();
-                                ti.poll_weather_only(
-                                    app.config.top_island.show_weather,
-                                    &app.config.top_island.weather_city,
-                                );
-                                ti.current_weather()
-                            } else {
-                                None
-                            };
-                            if let Some(wp) = &mut app.weather_popup {
-                                if wp.is_visible() {
-                                    wp.update_data(weather_now.clone());
+                            NotchStyle::PixelPerch => {
+                                let (weather_now, sys_ev) = if let Some(ti) = &mut app.top_island {
+                                    ti.force_hide();
+                                    let w = if app.config.top_island.show_weather {
+                                        ti.poll_weather_only(
+                                            true,
+                                            &app.config.top_island.weather_city,
+                                        );
+                                        ti.current_weather()
+                                    } else {
+                                        None
+                                    };
+                                    let ev = if !game_on {
+                                        ti.poll_system_event_only(
+                                            app.config.appearance.island_events_enabled,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    (w, ev)
+                                } else {
+                                    (None, None)
+                                };
+                                if let Some(wp) = &mut app.weather_popup {
+                                    if wp.is_visible() {
+                                        wp.update_data(weather_now.clone());
+                                    }
                                 }
-                            }
-                            if let Some(pp) = &mut app.pixel_perch {
-                                pp.set_popup_open(cc_open);
-                                if let Some(tsnap) = timer_snap {
-                                    pp.set_timer_state(tsnap, timer_finished, accent);
+                                if let Some(pp) = &mut app.pixel_perch {
+                                    pp.set_popup_open(cc_open);
+                                    if let Some(tsnap) = timer_snap {
+                                        pp.set_timer_state(tsnap, timer_finished, accent);
+                                    }
+                                    if let Some((title, dur)) = sys_ev {
+                                        pp.show_notification(title, dur, accent);
+                                    }
+                                    pp.set_media_and_lyrics(
+                                        app.media_state.clone(),
+                                        lyric_snap.as_ref(),
+                                        want_top_lyrics,
+                                    );
+                                    pp.poll(
+                                        &app.config.top_island,
+                                        app.config.behavior.hide_delay_ms,
+                                        app.config.behavior.hide_on_fullscreen,
+                                        muted,
+                                        weather_now,
+                                        accent,
+                                        &ignore,
+                                        mon,
+                                    );
                                 }
-                                pp.set_media_and_lyrics(
-                                    app.media_state.clone(),
-                                    lyric_snap.as_ref(),
-                                    want_top_lyrics,
-                                );
-                                pp.poll(
-                                    &app.config.top_island,
-                                    app.config.behavior.hide_on_fullscreen,
-                                    muted,
-                                    weather_now,
-                                    accent,
-                                    &ignore,
-                                    mon,
-                                );
                             }
                         }
                     }
@@ -363,6 +399,7 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                 app.config.behavior.hide_native_taskbar = false;
                 app.taskbar_guard.set_hidden(false);
                 let _ = app.config.save();
+                app.sync_settings_window();
             } else if wparam.0 as i32 == HOTKEY_LAUNCHER {
                 app.monitor_rect = primary_monitor_rect();
                 if let Some(ln) = &mut app.launcher {
@@ -435,6 +472,7 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                         app.config.music_card.position = MusicPosition::DockRight;
                     }
                     let _ = app.config.save();
+                    app.sync_settings_window();
                     app.compute_layout();
                     app.render();
                 }
@@ -445,6 +483,7 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                         app.config.music_card.y = Some(mc.pos_y);
                         let _ = app.config.save();
                     }
+                    app.sync_settings_window();
                 }
                 MUSIC_CMD_VOL_UP => {
                     let accent = app.config.appearance.effective_accent();
@@ -481,6 +520,7 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                 app.config.sticky_note = sn.config.clone();
                 let _ = app.config.save();
             }
+            app.sync_settings_window();
             LRESULT(0)
         }
         WM_TOGGLE_NOTE => {
@@ -505,6 +545,7 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                     );
                 }
                 let _ = app.config.save();
+                app.sync_settings_window();
                 let accent = app.config.appearance.effective_accent();
                 if let Some(sn) = &mut app.sticky_note {
                     sn.sync(
@@ -629,6 +670,9 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                         ti.refresh_weather();
                     }
                 }
+                TOP_CMD_OPEN_TASKMGR => {
+                    launch_pill_taskmgr();
+                }
                 TOP_CMD_TOGGLE_TIMER => {
                     if let Some(cc) = &mut app.control_center {
                         cc.hide();
@@ -702,6 +746,7 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                 TOP_CMD_TOGGLE_NOTE => {
                     app.config.sticky_note.enabled = !app.config.sticky_note.enabled;
                     let _ = app.config.save();
+                    app.sync_settings_window();
                     let accent = app.config.appearance.effective_accent();
                     let ignore = app.ignore_hwnds();
                     if let Some(sn) = &mut app.sticky_note {
@@ -729,6 +774,7 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                     if let Some(city) = city {
                         app.config.top_island.weather_city = city.clone();
                         let _ = app.config.save();
+                        app.sync_settings_window();
                         if let Some(ti) = &mut app.top_island {
                             ti.poll_weather_only(true, &city);
                             ti.refresh_weather();
@@ -743,6 +789,7 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                     {
                         app.config.top_island.google_calendar_ics_url = candidate.to_string();
                         let _ = app.config.save();
+                        app.sync_settings_window();
                         app.gcal.force_refresh(candidate);
                         let api_status = app.gcal_api.status();
                         if let Some(cal) = &mut app.calendar {
@@ -796,109 +843,17 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
         }
         WM_SETTINGS_CHANGED => {
             if let Some(st) = &app.settings {
-                let prev_music_pos = app.config.music_card.position;
-                let prev_music_corner = app.config.music_card.corner;
+                let prev = app.config.clone();
                 let mut new_cfg = st.config.clone();
-                // Preserve live pinned list order & saved card coords from dock
+                // Preserve live dock-owned list & runtime coords
                 new_cfg.pinned = app.config.pinned.clone();
                 new_cfg.music_card.x = app.config.music_card.x;
                 new_cfg.music_card.y = app.config.music_card.y;
                 new_cfg.music_card.detached =
-                    new_cfg.music_card.position == MusicPosition::Floating;
+                    new_cfg.appearance.show_music_pill
+                        && new_cfg.music_card.position == MusicPosition::Floating;
                 app.config = new_cfg;
-                crate::ui::chrome::set_global_surface_cfg(app.config.appearance.surface_cfg());
-                if let Some(ql) = &mut app.quicklook {
-                    if !app.config.quicklook.enabled {
-                        ql.hide();
-                    } else {
-                        ql.update_theme(
-                            app.config.top_island.bg_style,
-                            app.config.top_island.bg_style_end,
-                            app.config.top_island.bg_opacity.max(0.86),
-                            app.config.appearance.effective_accent(),
-                        );
-                    }
-                }
-                if let Some(sm) = &mut app.start_menu {
-                    sm.sync_from_config(&app.config.start_menu, &app.config.pinned);
-                }
-                app.sync_hook_flags();
-                app.wallpaper_watcher.poll(
-                    app.config.appearance.wallpaper_accent_enabled,
-                    app.config.appearance.wallpaper_accent_auto_refresh,
-                    app.config.appearance.wallpaper_accent_boost,
-                );
-                app.taskbar_guard
-                    .set_hidden(app.config.behavior.hide_native_taskbar);
-
-                let corner_center = |corner: MusicCardCorner, mon: RECT| -> (i32, i32) {
-                    match corner {
-                        MusicCardCorner::TopLeft => (mon.left + 138, mon.top + 186),
-                        MusicCardCorner::TopRight => (mon.right - 138, mon.top + 186),
-                        MusicCardCorner::BottomLeft => (mon.left + 138, mon.bottom - 200),
-                        MusicCardCorner::BottomRight => (mon.right - 138, mon.bottom - 200),
-                    }
-                };
-
-                if !app.config.appearance.show_music_pill
-                    || app.config.music_card.position != MusicPosition::Floating
-                {
-                    if let Some(mc) = &mut app.music_card {
-                        mc.redock();
-                    }
-                    app.config.music_card.detached = false;
-                } else if prev_music_pos != MusicPosition::Floating
-                    || prev_music_corner != app.config.music_card.corner
-                {
-                    let (cx, cy) = corner_center(app.config.music_card.corner, app.monitor_rect);
-                    let media = app.media_state.clone();
-                    let mon = app.monitor_rect;
-                    if let Some(mc) = &mut app.music_card {
-                        mc.detach_at(cx, cy, mon, media, false);
-                        app.config.music_card.detached = true;
-                        app.config.music_card.x = Some(mc.pos_x);
-                        app.config.music_card.y = Some(mc.pos_y);
-                    }
-                }
-                if wparam.0 == 1 {
-                    let _ = app.config.save();
-                }
-                let ignore = app.ignore_hwnds();
-                let enabled = app.config.appearance.active_window_border;
-                let accent = app.config.appearance.effective_accent();
-                let mon = app.monitor_rect;
-                let muted = app.osd.as_ref().map(|o| o.is_muted()).unwrap_or(false);
-                app.audio_viz
-                    .set_enabled(app.config.appearance.audio_visualizer_enabled);
-                if let Some(ti) = &mut app.top_island {
-                    ti.poll(
-                        &app.config.top_island,
-                        app.config.behavior.hide_delay_ms,
-                        app.config.behavior.hide_on_fullscreen,
-                        app.config.appearance.island_events_enabled,
-                        muted,
-                        &ignore,
-                        mon,
-                    );
-                }
-                if !app.config.top_island.enabled {
-                    if let Some(cc) = &mut app.control_center {
-                        cc.hide();
-                    }
-                }
-                let thick = app.config.appearance.border_thickness;
-                let glow = app.config.appearance.border_glow;
-                let aurora = app.config.appearance.border_aurora;
-                if let Some(wb) = &mut app.window_border {
-                    wb.update(enabled, accent, thick, glow, aurora, &ignore, mon);
-                }
-                let dim_on = app.config.appearance.focus_dimmer_enabled;
-                let dim_op = app.config.appearance.focus_dimmer_opacity;
-                if let Some(fd) = &mut app.focus_dimmer {
-                    fd.update(dim_on, dim_op, &ignore, mon);
-                }
-                app.compute_layout();
-                app.render();
+                app.apply_live_config(&prev, wparam.0 == 1);
             }
             LRESULT(0)
         }
@@ -1045,6 +1000,9 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
             LRESULT(0)
         }
         WM_SETTINGS_TEST_NOTIF => {
+            if !app.config.top_island.enabled || !app.config.top_island.show_win_notifications {
+                return LRESULT(0);
+            }
             let accent = app.config.appearance.effective_accent();
             let text = if app.config.top_island.notif_show_body {
                 "PillDock · Notifica di test · Le notifiche di Windows appaiono qui!".to_string()
@@ -1069,10 +1027,7 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
             crate::ui::chrome::invalidate_wallpaper_backdrop();
             app.wallpaper_watcher
                 .force_refresh(app.config.appearance.wallpaper_accent_boost);
-            app.render();
-            if let Some(st) = &mut app.settings {
-                st.render_now();
-            }
+            app.refresh_all_module_themes();
             LRESULT(0)
         }
         WM_INPUT => {
@@ -1110,6 +1065,9 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
             LRESULT(0)
         }
         WM_ALT_TAB_STEP => {
+            if !app.config.alt_tab.enabled {
+                return LRESULT(0);
+            }
             let reverse = wparam.0 != 0;
             app.monitor_rect = primary_monitor_rect();
             let ignore = app.ignore_hwnds();
@@ -1200,6 +1158,12 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
         WM_QUICKLOOK_LOADED => {
             if let Some(ql) = &mut app.quicklook {
                 ql.on_worker_loaded();
+            }
+            LRESULT(0)
+        }
+        WM_OPEN_TASKMGR => {
+            if app.config.taskmgr.intercept_ctrl_shift_esc {
+                launch_pill_taskmgr();
             }
             LRESULT(0)
         }

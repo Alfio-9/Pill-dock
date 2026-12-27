@@ -188,6 +188,24 @@ impl LayeredSurface {
         }
     }
 
+    /// Fast O(W*H) memcpy from a pre-rendered static backdrop surface of identical size.
+    pub fn copy_from(&mut self, src: &LayeredSurface) -> bool {
+        if self.width != src.width
+            || self.height != src.height
+            || self.bits.is_null()
+            || src.bits.is_null()
+        {
+            return false;
+        }
+        let byte_len = (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4);
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.bits, self.bits, byte_len);
+        }
+        true
+    }
+
     pub fn bind(&self, rt: &ID2D1DCRenderTarget) -> windows::core::Result<()> {
         let rc = RECT {
             left: 0,

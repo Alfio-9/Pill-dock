@@ -3,15 +3,18 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWM_CLOAKED_SHELL,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, ShellExecuteW, QUNS_PRESENTATION_MODE,
-    QUNS_RUNNING_D3D_FULL_SCREEN,
+    IVirtualDesktopManager, SHQueryUserNotificationState, ShellExecuteW, VirtualDesktopManager,
+    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow,
@@ -28,6 +31,8 @@ pub struct RunningWindow {
     pub title: String,
     pub exe_path: String,
     pub is_focused: bool,
+    pub on_current_desktop: bool,
+    pub desktop_id: Option<GUID>,
 }
 
 #[derive(Debug, Clone)]
@@ -137,14 +142,34 @@ fn friendly_app_name(exe_path: &str, title: &str) -> String {
 struct EnumContext {
     ignore: Vec<HWND>,
     foreground: HWND,
+    include_other_desktops: bool,
+    vdm: Option<IVirtualDesktopManager>,
     windows: Vec<RunningWindow>,
 }
 
 pub fn enumerate_running_windows(ignore_hwnds: &[HWND]) -> Vec<RunningWindow> {
+    enumerate_running_windows_ex(ignore_hwnds, false)
+}
+
+/// Enumerates top-level taskbar windows. When `include_other_desktops` is `true`,
+/// uses the official `IVirtualDesktopManager` COM interface (instantiated once per scan)
+/// to also include valid windows on other Windows Virtual Desktops while still rejecting
+/// suspended UWP (`DWM_CLOAKED_APP`) and hidden shell windows.
+pub fn enumerate_running_windows_ex(
+    ignore_hwnds: &[HWND],
+    include_other_desktops: bool,
+) -> Vec<RunningWindow> {
     let fg = unsafe { GetForegroundWindow() };
+    let vdm = if include_other_desktops {
+        unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok() }
+    } else {
+        None
+    };
     let mut ctx = EnumContext {
         ignore: ignore_hwnds.to_vec(),
         foreground: fg,
+        include_other_desktops,
+        vdm,
         windows: Vec::new(),
     };
     unsafe {
@@ -159,9 +184,11 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         return BOOL(1);
     }
 
-    if !is_taskbar_window(hwnd) {
+    let Some((on_current_desktop, desktop_id)) =
+        classify_taskbar_window(hwnd, ctx.include_other_desktops, ctx.vdm.as_ref())
+    else {
         return BOOL(1);
-    }
+    };
 
     let title = get_window_title(hwnd);
     if title.is_empty() {
@@ -178,17 +205,30 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         title,
         exe_path,
         is_focused: hwnd == ctx.foreground,
+        on_current_desktop,
+        desktop_id,
     });
 
     BOOL(1)
 }
 
 pub unsafe fn is_taskbar_window(hwnd: HWND) -> bool {
+    classify_taskbar_window(hwnd, false, None).is_some()
+}
+
+unsafe fn classify_taskbar_window(
+    hwnd: HWND,
+    include_other_desktops: bool,
+    vdm: Option<&IVirtualDesktopManager>,
+) -> Option<(bool, Option<GUID>)> {
     if !IsWindowVisible(hwnd).as_bool() {
-        return false;
+        return None;
     }
 
-    // Check DWM cloaking (filters UWP suspended & other virtual desktops)
+    // Check DWM cloaking:
+    // - cloaked == 0 -> visible on current desktop
+    // - cloaked == DWM_CLOAKED_SHELL (only) -> candidate window on another Virtual Desktop
+    // - DWM_CLOAKED_APP / DWM_CLOAKED_INHERITED -> suspended UWP / hidden shell ghost -> reject
     let mut cloaked: u32 = 0;
     let hr = DwmGetWindowAttribute(
         hwnd,
@@ -196,21 +236,38 @@ pub unsafe fn is_taskbar_window(hwnd: HWND) -> bool {
         &mut cloaked as *mut _ as *mut std::ffi::c_void,
         std::mem::size_of::<u32>() as u32,
     );
-    if hr.is_ok() && cloaked != 0 {
-        return false;
-    }
+
+    let (on_current_desktop, desktop_id) = if hr.is_ok() && cloaked != 0 {
+        if !include_other_desktops || cloaked != DWM_CLOAKED_SHELL {
+            return None;
+        }
+        let vdm = vdm?;
+        // Must NOT be on the current virtual desktop (a shell-cloaked window on the current
+        // desktop is a hidden OS shell host like Start/Search, not a user window).
+        let on_curr = vdm.IsWindowOnCurrentVirtualDesktop(hwnd).ok()?.as_bool();
+        if on_curr {
+            return None;
+        }
+        let guid = vdm.GetWindowDesktopId(hwnd).ok()?;
+        if guid == GUID::zeroed() {
+            return None;
+        }
+        (false, Some(guid))
+    } else {
+        (true, None)
+    };
 
     let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
     let is_app_window = (ex_style & WS_EX_APPWINDOW.0) != 0;
     let is_tool_window = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
 
     if is_tool_window && !is_app_window {
-        return false;
+        return None;
     }
 
     let owner = GetWindow(hwnd, GW_OWNER).unwrap_or(HWND(std::ptr::null_mut()));
     if !owner.0.is_null() && !is_app_window {
-        return false;
+        return None;
     }
 
     // Filter shell/desktop classes
@@ -228,14 +285,14 @@ pub unsafe fn is_taskbar_window(hwnd: HWND) -> bool {
             | "LocalMacIslandDockIsland"
             | "WindhawkMacIslandDockGlass"
     ) {
-        return false;
+        return None;
     }
 
     if GetWindowTextLengthW(hwnd) == 0 {
-        return false;
+        return None;
     }
 
-    true
+    Some((on_current_desktop, desktop_id))
 }
 
 fn get_class_name(hwnd: HWND) -> String {

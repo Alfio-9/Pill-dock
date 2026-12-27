@@ -1,7 +1,10 @@
+use crate::core::config::{accent_rgb_key, AccentColor, BackgroundStyle, SurfaceMode, SurfaceStyleCfg};
 use crate::core::layered::{trim_working_set, LayeredSurface};
+use crate::core::win_utils::primary_monitor_rect;
 use crate::system::audio_viz::{AudioVizSnapshot, VIZ_BANDS};
 use crate::system::lyrics::LyricsSnapshot;
 use crate::system::media::{MediaCommand, MediaState};
+use crate::ui::chrome::{draw_surface, global_surface_cfg, SurfaceSpec};
 use std::f32::consts::PI;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -86,7 +89,15 @@ pub struct MusicCardWindow {
 
     hovered_btn: Option<CardButton>,
     card_hovered: bool,
+    cursor_local: Option<(f32, f32)>,
     tracking_mouse: bool,
+    bg_style: BackgroundStyle,
+    bg_style_end: Option<BackgroundStyle>,
+    bg_opacity: f32,
+    accent: AccentColor,
+    accent_rgb_key: u32,
+    surface_cfg: SurfaceStyleCfg,
+    monitor_rect: RECT,
 
     // Drag state
     dragging: bool,
@@ -211,7 +222,15 @@ impl MusicCardWindow {
             pos_y: 100,
             hovered_btn: None,
             card_hovered: false,
+            cursor_local: None,
             tracking_mouse: false,
+            bg_style: BackgroundStyle::Obsidian,
+            bg_style_end: None,
+            bg_opacity: 0.90,
+            accent: AccentColor::Ice,
+            accent_rgb_key: accent_rgb_key(AccentColor::Ice),
+            surface_cfg: global_surface_cfg(),
+            monitor_rect: primary_monitor_rect(),
             dragging: false,
             drag_offset_x: 0,
             drag_offset_y: 0,
@@ -275,10 +294,38 @@ impl MusicCardWindow {
         Ok(card)
     }
 
+    pub fn set_theme(
+        &mut self,
+        bg_style: BackgroundStyle,
+        bg_style_end: Option<BackgroundStyle>,
+        bg_opacity: f32,
+        accent: AccentColor,
+        monitor_rect: RECT,
+    ) {
+        let new_accent_key = accent_rgb_key(accent);
+        let new_surface = global_surface_cfg();
+        let changed = self.bg_style != bg_style
+            || self.bg_style_end != bg_style_end
+            || (self.bg_opacity - bg_opacity).abs() > 0.005
+            || self.accent_rgb_key != new_accent_key
+            || self.surface_cfg != new_surface;
+        self.bg_style = bg_style;
+        self.bg_style_end = bg_style_end;
+        self.bg_opacity = bg_opacity.clamp(0.75, 0.96);
+        self.accent = accent;
+        self.accent_rgb_key = new_accent_key;
+        self.surface_cfg = new_surface;
+        self.monitor_rect = monitor_rect;
+        if changed && self.visible {
+            self.render();
+        }
+    }
+
     pub fn restore_detached_state(&mut self, x: Option<i32>, y: Option<i32>, monitor_rect: RECT) {
         let win_w = CARD_W + FLUID_PAD * 2;
         let win_h = CARD_H + FLUID_PAD * 2;
         self.detached = true;
+        self.monitor_rect = monitor_rect;
         self.dock_snap_y = monitor_rect.bottom - 95;
         self.pos_x = x
             .unwrap_or(monitor_rect.right - win_w - 24)
@@ -301,6 +348,7 @@ impl MusicCardWindow {
         self.detached = true;
         self.snapping_back = false;
         self.media_state = media;
+        self.monitor_rect = monitor_rect;
         self.dock_snap_y = monitor_rect.bottom - 95;
 
         let win_w = CARD_W + FLUID_PAD * 2;
@@ -309,6 +357,16 @@ impl MusicCardWindow {
         self.pos_y = (center_y - win_h / 2).clamp(monitor_rect.top, monitor_rect.bottom - win_h);
         self.last_pos_x = self.pos_x as f32;
         self.last_pos_y = self.pos_y as f32;
+
+        if self.media_state.is_none() {
+            if self.visible {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                self.visible = false;
+            }
+            return;
+        }
 
         // Strong ferrofluid detach impulse: liquid pop + downward magnetic neck pull
         self.fluid_energy = 1.35;
@@ -684,7 +742,15 @@ impl MusicCardWindow {
         }
 
         let hit = self.hit_test_btn(x, y);
-        if hit != self.hovered_btn {
+        let prev_cur = self.cursor_local;
+        self.cursor_local = Some((x as f32, y as f32));
+        let scfg = global_surface_cfg();
+        let spec_moved = scfg.mode == SurfaceMode::LiquidGlass
+            && scfg.cursor_specular
+            && prev_cur
+                .map(|(px, py)| (px - x as f32).abs() + (py - y as f32).abs() >= 4.0)
+                .unwrap_or(true);
+        if hit != self.hovered_btn || spec_moved {
             self.hovered_btn = hit;
             self.render();
         }
@@ -730,6 +796,7 @@ impl MusicCardWindow {
         self.tracking_mouse = false;
         self.card_hovered = false;
         self.hovered_btn = None;
+        self.cursor_local = None;
         if !self.anim_running {
             self.render();
         }
@@ -1036,68 +1103,15 @@ impl MusicCardWindow {
                 }
             }
 
-            // 2. Card body + soft shadow + obsidian smoked-glass gradient with subtle cover tint + specular border
-            let bg_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: 0.092 + ar * 0.085,
-                        g: 0.098 + ag * 0.085,
-                        b: 0.115 + ab * 0.085,
-                        a: 0.93,
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.52,
-                    color: D2D1_COLOR_F {
-                        r: 0.055 + ar * 0.025,
-                        g: 0.059 + ag * 0.025,
-                        b: 0.072 + ab * 0.025,
-                        a: 0.95,
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: 0.036,
-                        g: 0.039,
-                        b: 0.049,
-                        a: 0.97,
-                    },
-                },
-            ];
-            let border_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: D2D1_COLOR_F {
-                        r: 0.72 + ar * 0.28,
-                        g: 0.72 + ag * 0.28,
-                        b: 0.72 + ab * 0.28,
-                        a: 0.30 + 0.14 * self.fluid_energy.min(1.0),
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.5,
-                    color: D2D1_COLOR_F {
-                        r: 0.85,
-                        g: 0.90,
-                        b: 1.0,
-                        a: 0.13 + 0.08 * self.fluid_energy.min(1.0),
-                    },
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: D2D1_COLOR_F {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 0.08,
-                    },
-                },
-            ];
-
+            // 2. Unified Surface Material (Classic / Frosted / LiquidGlass + ferrofluid geometry)
+            let (acc_r, acc_g, acc_b) = self.accent.rgb();
+            let card_rect = D2D_RECT_F {
+                left: ox + 0.5,
+                top: oy + 0.5,
+                right: ox + cw - 0.5,
+                bottom: oy + ch - 0.5,
+            };
             if is_fluid {
-                // Ferrofluid deformed shadow
                 if let Some(sh_geo) = &fluid_sh_geo {
                     if let Ok(sh_b) = rt.CreateSolidColorBrush(
                         &D2D1_COLOR_F {
@@ -1111,103 +1125,79 @@ impl MusicCardWindow {
                         rt.FillGeometry(sh_geo, &sh_b, None);
                     }
                 }
-
-                // Ferrofluid deformed body + glossy metallic-liquid rim
-                if let Some(body_geo) = &fluid_body_geo {
-                    if let Ok(sc) = rt.CreateGradientStopCollection(
-                        &bg_stops,
-                        D2D1_GAMMA_2_2,
-                        D2D1_EXTEND_MODE_CLAMP,
-                    ) {
-                        let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                            startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                            endPoint: D2D_POINT_2F { x: 0.0, y: oy + ch },
-                        };
-                        if let Ok(bg) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                            rt.FillGeometry(body_geo, &bg, None);
-                        }
-                    }
-                    if let Ok(sc) = rt.CreateGradientStopCollection(
-                        &border_stops,
-                        D2D1_GAMMA_2_2,
-                        D2D1_EXTEND_MODE_CLAMP,
-                    ) {
-                        let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                            startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                            endPoint: D2D_POINT_2F { x: 0.0, y: oy + ch },
-                        };
-                        if let Ok(bb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                            rt.DrawGeometry(
-                                body_geo,
-                                &bb,
-                                1.2 + 0.5 * self.fluid_energy.min(1.0),
-                                None,
-                            );
-                        }
-                    }
-                }
-            } else {
-                // Razor-sharp resting portrait card
-                for (spread, y_off, alpha) in [(6.0, 5.0, 0.14), (3.0, 3.0, 0.22), (1.2, 1.5, 0.28)]
-                {
-                    if let Ok(sh) = rt.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: 0.0,
-                            g: 0.0,
-                            b: 0.0,
-                            a: alpha,
-                        },
-                        None,
-                    ) {
-                        let rr = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: ox - spread,
-                                top: oy - spread + y_off,
-                                right: ox + cw + spread,
-                                bottom: oy + ch + spread + y_off,
-                            },
-                            radiusX: radius + spread * 0.5,
-                            radiusY: radius + spread * 0.5,
-                        };
-                        rt.FillRoundedRectangle(&rr, &sh);
-                    }
-                }
-
-                let card_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: ox + 0.5,
-                        top: oy + 0.5,
-                        right: ox + cw - 0.5,
-                        bottom: oy + ch - 0.5,
+            }
+            draw_surface(
+                rt,
+                Some(&self.d2d_factory),
+                &SurfaceSpec {
+                    rect: card_rect,
+                    radius,
+                    screen_rect: RECT {
+                        left: self.pos_x + ox.round() as i32,
+                        top: self.pos_y + oy.round() as i32,
+                        right: self.pos_x + (ox + cw).round() as i32,
+                        bottom: self.pos_y + (oy + ch).round() as i32,
                     },
-                    radiusX: radius,
-                    radiusY: radius,
+                    monitor_rect: self.monitor_rect,
+                    bg_style: self.bg_style,
+                    bg_style_end: self.bg_style_end,
+                    opacity: (self.bg_opacity + 0.04).clamp(0.76, 0.96),
+                    accent_rgb: (
+                        (acc_r * 0.65 + ar * 0.35).clamp(0.0, 1.0),
+                        (acc_g * 0.65 + ag * 0.35).clamp(0.0, 1.0),
+                        (acc_b * 0.65 + ab * 0.35).clamp(0.0, 1.0),
+                    ),
+                    cursor_local: self.cursor_local,
+                    flush_top: false,
+                    draw_shadow: !is_fluid,
+                },
+                if is_fluid { fluid_body_geo.as_ref() } else { None },
+            );
+            // Subtle album-art tint wash over top half so each track breathes subtly
+            let tint_stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: D2D1_COLOR_F {
+                        r: ar,
+                        g: ag,
+                        b: ab,
+                        a: 0.10,
+                    },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: D2D1_COLOR_F {
+                        r: ar,
+                        g: ag,
+                        b: ab,
+                        a: 0.0,
+                    },
+                },
+            ];
+            if let Ok(sc) = rt.CreateGradientStopCollection(
+                &tint_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F { x: 0.0, y: oy },
+                    endPoint: D2D_POINT_2F {
+                        x: 0.0,
+                        y: oy + ch * 0.65,
+                    },
                 };
-
-                if let Ok(sc) = rt.CreateGradientStopCollection(
-                    &bg_stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                ) {
-                    let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                        endPoint: D2D_POINT_2F { x: 0.0, y: oy + ch },
-                    };
-                    if let Ok(bg) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                        rt.FillRoundedRectangle(&card_rr, &bg);
-                    }
-                }
-                if let Ok(sc) = rt.CreateGradientStopCollection(
-                    &border_stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                ) {
-                    let gp = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: D2D_POINT_2F { x: 0.0, y: oy },
-                        endPoint: D2D_POINT_2F { x: 0.0, y: oy + ch },
-                    };
-                    if let Ok(bb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
-                        rt.DrawRoundedRectangle(&card_rr, &bb, 1.1, None);
+                if let Ok(tb) = rt.CreateLinearGradientBrush(&gp, None, &sc) {
+                    if let Some(body_geo) = fluid_body_geo.as_ref().filter(|_| is_fluid) {
+                        rt.FillGeometry(body_geo, &tb, None);
+                    } else {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: card_rect,
+                                radiusX: radius,
+                                radiusY: radius,
+                            },
+                            &tb,
+                        );
                     }
                 }
             }

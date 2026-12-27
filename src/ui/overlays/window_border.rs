@@ -1,4 +1,4 @@
-use crate::core::config::AccentColor;
+use crate::core::config::{accent_rgb_key, AccentColor};
 use crate::core::layered::{trim_working_set, LayeredSurface};
 use crate::system::windows_tracker::{is_fullscreen_active, is_taskbar_window};
 use windows::core::w;
@@ -29,6 +29,7 @@ pub struct WindowBorder {
     last_target: HWND,
     last_rect: RECT,
     last_accent: AccentColor,
+    last_accent_rgb_key: u32,
     last_thickness: f32,
     last_glow: f32,
     last_aurora: bool,
@@ -70,6 +71,7 @@ impl WindowBorder {
                 last_target: HWND(std::ptr::null_mut()),
                 last_rect: RECT::default(),
                 last_accent: AccentColor::Ice,
+                last_accent_rgb_key: accent_rgb_key(AccentColor::Ice),
                 last_thickness: 1.9,
                 last_glow: 0.65,
                 last_aurora: false,
@@ -180,9 +182,10 @@ impl WindowBorder {
 
         let prev_w = self.last_rect.right - self.last_rect.left;
         let prev_h = self.last_rect.bottom - self.last_rect.top;
+        let accent_key = accent_rgb_key(accent);
         let size_or_color_changed = w != prev_w
             || h != prev_h
-            || accent != self.last_accent
+            || accent_key != self.last_accent_rgb_key
             || (thickness - self.last_thickness).abs() > 0.05
             || (glow - self.last_glow).abs() > 0.02
             || aurora != self.last_aurora
@@ -194,6 +197,7 @@ impl WindowBorder {
         self.last_target = fg;
         self.last_rect = rc;
         self.last_accent = accent;
+        self.last_accent_rgb_key = accent_key;
         self.last_thickness = thickness;
         self.last_glow = glow;
         self.last_aurora = aurora;
