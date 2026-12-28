@@ -1779,6 +1779,7 @@ impl DockApp {
 
         if save {
             let _ = self.config.save();
+            crate::ui::taskmgr::notify_taskmgr_theme_changed();
         }
         self.compute_layout();
         self.update_auto_hide_state();

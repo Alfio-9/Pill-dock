@@ -430,6 +430,7 @@ impl ThemePreset {
         cfg.appearance.bg_style_end = None;
         cfg.top_island.bg_style_end = None;
         cfg.start_menu.bg_style_end = None;
+        cfg.radial_menu.bg_style_end = None;
         cfg.appearance.wallpaper_accent_enabled = false;
         match self {
             ThemePreset::ObsidianMinimal => {
@@ -442,6 +443,8 @@ impl ThemePreset {
                 cfg.top_island.bg_opacity = 0.90;
                 cfg.start_menu.bg_style = BackgroundStyle::Obsidian;
                 cfg.start_menu.bg_opacity = 0.92;
+                cfg.radial_menu.bg_style = BackgroundStyle::Obsidian;
+                cfg.radial_menu.bg_opacity = 0.90;
             }
             ThemePreset::IceNord => {
                 cfg.appearance.bg_style = BackgroundStyle::IceBlue;
@@ -453,6 +456,8 @@ impl ThemePreset {
                 cfg.top_island.bg_opacity = 0.86;
                 cfg.start_menu.bg_style = BackgroundStyle::IceBlue;
                 cfg.start_menu.bg_opacity = 0.88;
+                cfg.radial_menu.bg_style = BackgroundStyle::IceBlue;
+                cfg.radial_menu.bg_opacity = 0.88;
             }
             ThemePreset::NeonViolet => {
                 cfg.appearance.bg_style = BackgroundStyle::Midnight;
@@ -464,6 +469,8 @@ impl ThemePreset {
                 cfg.top_island.bg_opacity = 0.90;
                 cfg.start_menu.bg_style = BackgroundStyle::Midnight;
                 cfg.start_menu.bg_opacity = 0.92;
+                cfg.radial_menu.bg_style = BackgroundStyle::Midnight;
+                cfg.radial_menu.bg_opacity = 0.90;
             }
             ThemePreset::LiquidGlass => {
                 cfg.appearance.bg_style = BackgroundStyle::LiquidGlass;
@@ -475,6 +482,8 @@ impl ThemePreset {
                 cfg.top_island.bg_opacity = 0.82;
                 cfg.start_menu.bg_style = BackgroundStyle::LiquidGlass;
                 cfg.start_menu.bg_opacity = 0.84;
+                cfg.radial_menu.bg_style = BackgroundStyle::LiquidGlass;
+                cfg.radial_menu.bg_opacity = 0.84;
             }
         }
     }
@@ -1064,6 +1073,12 @@ pub struct RadialMenuConfig {
     pub enabled: bool,
     #[serde(default = "default_radial_slices")]
     pub slices: [RadialSliceConfig; 6],
+    #[serde(default)]
+    pub bg_style: BackgroundStyle,
+    #[serde(default)]
+    pub bg_style_end: Option<BackgroundStyle>,
+    #[serde(default = "default_radial_opacity")]
+    pub bg_opacity: f32,
 }
 
 impl Default for RadialMenuConfig {
@@ -1071,8 +1086,15 @@ impl Default for RadialMenuConfig {
         Self {
             enabled: true,
             slices: default_radial_slices(),
+            bg_style: BackgroundStyle::Obsidian,
+            bg_style_end: None,
+            bg_opacity: default_radial_opacity(),
         }
     }
+}
+
+fn default_radial_opacity() -> f32 {
+    0.90
 }
 
 fn default_radial_slices() -> [RadialSliceConfig; 6] {
@@ -1602,6 +1624,22 @@ mod tests {
 
         let enabled: AltTabConfig = serde_json::from_str(r#"{"show_all_desktops":true}"#).unwrap();
         assert!(enabled.show_all_desktops);
+    }
+
+    #[test]
+    fn radial_menu_config_defaults_background_for_legacy_json() {
+        let parsed: RadialMenuConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert_eq!(parsed.bg_style, BackgroundStyle::Obsidian);
+        assert!(parsed.bg_style_end.is_none());
+        assert!((parsed.bg_opacity - 0.90).abs() < 1e-3);
+
+        let custom: RadialMenuConfig = serde_json::from_str(
+            r#"{"bg_style":"emerald","bg_style_end":"ocean","bg_opacity":0.82}"#,
+        )
+        .unwrap();
+        assert_eq!(custom.bg_style, BackgroundStyle::Emerald);
+        assert_eq!(custom.bg_style_end, Some(BackgroundStyle::Ocean));
+        assert!((custom.bg_opacity - 0.82).abs() < 1e-3);
     }
 
     #[test]

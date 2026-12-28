@@ -23,12 +23,15 @@ use crate::system::taskmgr_extras::{
     launch_agy_process_info, query_file_locks, set_eco_mode, set_process_suspended,
     terminate_process_tree, AgyProcessContext, FileLockOwner,
 };
+use crate::system::wallpaper_accent::WallpaperAccentWatcher;
 use crate::ui::chrome::set_global_surface_cfg;
 use model::{build_process_rows, filter_ports, ProcessRow, SortCol};
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
@@ -50,9 +53,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowLongPtrW, KillTimer, LoadCursorW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, IDC_SIZENESW,
+    CreateWindowExW, DefWindowProcW, FindWindowW, GetCursorPos, GetWindowLongPtrW, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, IDC_SIZENESW,
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SIZE_MINIMIZED, SW_MINIMIZE, SW_SHOW, WM_APP, WM_CHAR,
     WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
@@ -62,8 +65,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const TASKMGR_CLASS_NAME: windows::core::PCWSTR = w!("PillDockTaskMgrClass");
 const WM_TASKMGR_SNAPSHOT: u32 = WM_APP + 1;
 const WM_TASKMGR_LOCKS_READY: u32 = WM_APP + 2;
+pub const WM_TASKMGR_RELOAD_THEME: u32 = WM_APP + 3;
 const TIMER_LAZY_ICONS: usize = 1;
 const TIMER_TOAST_CLEAR: usize = 2;
+
+/// Notifies an open standalone `pill-taskmgr.exe` window to reload theme/surface/accent live.
+pub fn notify_taskmgr_theme_changed() {
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(TASKMGR_CLASS_NAME, None) {
+            if !hwnd.0.is_null() {
+                let _ = PostMessageW(hwnd, WM_TASKMGR_RELOAD_THEME, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
 
 pub(super) const SHADOW_PAD: i32 = 16;
 pub(super) const HEADER_H: f32 = 52.0;
@@ -276,6 +291,9 @@ pub struct TaskMgrWindow {
     pub(super) bg_style_end: Option<BackgroundStyle>,
     pub(super) bg_opacity: f32,
     pub(super) accent: AccentColor,
+    pub(super) config_path: PathBuf,
+    pub(super) config_mtime: Option<SystemTime>,
+    pub(super) wallpaper_watcher: WallpaperAccentWatcher,
     pub(super) is_elevated: bool,
 
     pub(super) tab: TaskMgrTab,
@@ -323,8 +341,16 @@ pub struct TaskMgrWindow {
 
 impl TaskMgrWindow {
     pub fn create(hinstance: HINSTANCE) -> windows::core::Result<Box<Self>> {
+        let config_path = DockConfig::config_path();
+        let config_mtime = fs::metadata(&config_path).and_then(|m| m.modified()).ok();
         let cfg = DockConfig::load_or_create();
         set_global_surface_cfg(cfg.appearance.surface_cfg());
+        let mut wallpaper_watcher = WallpaperAccentWatcher::new();
+        wallpaper_watcher.poll(
+            cfg.appearance.wallpaper_accent_enabled,
+            cfg.appearance.wallpaper_accent_auto_refresh,
+            cfg.appearance.wallpaper_accent_boost,
+        );
 
         let d2d_factory: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
@@ -395,10 +421,13 @@ impl TaskMgrWindow {
             snap: Arc::new(TaskMgrSnapshot::default()),
             rows: Vec::new(),
             port_indices: Vec::new(),
-            bg_style: cfg.top_island.bg_style,
-            bg_style_end: cfg.top_island.bg_style_end,
-            bg_opacity: cfg.top_island.bg_opacity.max(0.88),
+            bg_style: cfg.appearance.bg_style,
+            bg_style_end: cfg.appearance.bg_style_end,
+            bg_opacity: cfg.appearance.bg_opacity.max(0.86),
             accent,
+            config_path,
+            config_mtime,
+            wallpaper_watcher,
             is_elevated: is_process_elevated(),
             tab: TaskMgrTab::Processes,
             sort_col: SortCol::Cpu,
@@ -498,9 +527,39 @@ impl TaskMgrWindow {
         }
     }
 
+    fn apply_theme_from_config(&mut self) {
+        self.config_mtime = fs::metadata(&self.config_path).and_then(|m| m.modified()).ok();
+        let cfg = DockConfig::load_or_create();
+        set_global_surface_cfg(cfg.appearance.surface_cfg());
+        self.wallpaper_watcher.poll(
+            cfg.appearance.wallpaper_accent_enabled,
+            cfg.appearance.wallpaper_accent_auto_refresh,
+            cfg.appearance.wallpaper_accent_boost,
+        );
+        self.bg_style = cfg.appearance.bg_style;
+        self.bg_style_end = cfg.appearance.bg_style_end;
+        self.bg_opacity = cfg.appearance.bg_opacity.max(0.86);
+        self.accent = cfg.appearance.effective_accent();
+        let (ar, ag, ab) = self.accent.rgb();
+        if let Ok(new_brushes) = unsafe { TaskMgrBrushes::create(&self.rt, ar, ag, ab) } {
+            self.brushes = new_brushes;
+        }
+        self.chrome_backdrop = None;
+    }
+
+    fn reload_theme_from_config(&mut self) {
+        self.apply_theme_from_config();
+        self.render();
+    }
+
     fn on_snapshot_ready(&mut self) {
         if let Some(eng) = &self.engine {
             self.snap = eng.snapshot();
+        }
+        // Fallback sync for elevated instances (UIPI) or manual config.json edits
+        let latest_mtime = fs::metadata(&self.config_path).and_then(|m| m.modified()).ok();
+        if latest_mtime != self.config_mtime {
+            self.apply_theme_from_config();
         }
         // Prune exited PIDs from eco/suspended tracking sets
         if !self.eco_pids.is_empty() || !self.suspended_pids.is_empty() {
@@ -1666,6 +1725,10 @@ unsafe extern "system" fn taskmgr_wnd_proc(
         }
         WM_TASKMGR_LOCKS_READY => {
             tm.on_locks_ready();
+            LRESULT(0)
+        }
+        WM_TASKMGR_RELOAD_THEME => {
+            tm.reload_theme_from_config();
             LRESULT(0)
         }
         WM_DROPFILES => {

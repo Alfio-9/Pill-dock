@@ -150,6 +150,7 @@ enum SliderId {
     WallpaperBoost,
     AltTabCardWidth,
     AltTabOpacity,
+    RadialOpacity,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -214,6 +215,7 @@ pub struct SettingsWindow {
     dock_bg_edit_right: bool,
     top_bg_edit_right: bool,
     start_bg_edit_right: bool,
+    radial_bg_edit_right: bool,
 }
 
 impl SettingsWindow {
@@ -299,6 +301,7 @@ impl SettingsWindow {
             dock_bg_edit_right: false,
             top_bg_edit_right: false,
             start_bg_edit_right: false,
+            radial_bg_edit_right: false,
         });
 
         unsafe {

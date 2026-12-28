@@ -881,6 +881,15 @@ impl SettingsWindow {
                 ),
                 ((self.config.alt_tab.bg_opacity - 0.65) / 0.31).clamp(0.0, 1.0),
             ),
+            SliderId::RadialOpacity => (
+                "Opacità menu radiale",
+                "Livello di copertura dello sfondo circolare del menu radiale.",
+                format!(
+                    "{}%",
+                    (self.config.radial_menu.bg_opacity * 100.0).round() as i32
+                ),
+                ((self.config.radial_menu.bg_opacity - 0.65) / 0.31).clamp(0.0, 1.0),
+            ),
         }
     }
 
@@ -956,6 +965,9 @@ impl SettingsWindow {
             }
             SliderId::AltTabOpacity => {
                 self.config.alt_tab.bg_opacity = 0.65 + t * 0.31
+            }
+            SliderId::RadialOpacity => {
+                self.config.radial_menu.bg_opacity = 0.65 + t * 0.31
             }
         }
         self.notify_owner(false);

@@ -1,6 +1,7 @@
 use crate::core::config::{AccentColor, BackgroundStyle, RadialAction, RadialSliceConfig};
 use crate::core::icons::IconCache;
 use crate::core::layered::{trim_working_set, LayeredSurface};
+use crate::ui::chrome::{draw_surface, SurfaceSpec};
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 use std::ffi::OsStr;
@@ -58,7 +59,10 @@ pub struct RadialMenuWindow {
     bitmap_cache: HashMap<String, ID2D1Bitmap>,
     accent: AccentColor,
     bg_style: BackgroundStyle,
+    bg_style_end: Option<BackgroundStyle>,
     bg_opacity: f32,
+    monitor_rect: RECT,
+    cursor_local: Option<(f32, f32)>,
 
     pop_scale: f32,
     pop_vel: f32,
@@ -116,7 +120,10 @@ impl RadialMenuWindow {
             bitmap_cache: HashMap::new(),
             accent: AccentColor::Ice,
             bg_style: BackgroundStyle::Obsidian,
+            bg_style_end: None,
             bg_opacity: 0.90,
+            monitor_rect: RECT::default(),
+            cursor_local: None,
             pop_scale: 1.0,
             pop_vel: 0.0,
             anim_running: false,
@@ -154,6 +161,7 @@ impl RadialMenuWindow {
         Ok(win)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn open_at(
         &mut self,
         cx: i32,
@@ -161,6 +169,7 @@ impl RadialMenuWindow {
         slices: [RadialSliceConfig; SLICE_COUNT],
         accent: AccentColor,
         bg_style: BackgroundStyle,
+        bg_style_end: Option<BackgroundStyle>,
         bg_opacity: f32,
         monitor_rect: RECT,
     ) {
@@ -168,8 +177,11 @@ impl RadialMenuWindow {
         self.bitmap_cache.clear();
         self.accent = accent;
         self.bg_style = bg_style;
+        self.bg_style_end = bg_style_end;
         self.bg_opacity = bg_opacity;
+        self.monitor_rect = monitor_rect;
         self.hovered_slice = None;
+        self.cursor_local = None;
 
         self.pos_x = (cx - WIN_SIZE / 2).clamp(monitor_rect.left + 8, monitor_rect.right - WIN_SIZE - 8);
         self.pos_y = (cy - WIN_SIZE / 2).clamp(monitor_rect.top + 8, monitor_rect.bottom - WIN_SIZE - 8);
@@ -263,6 +275,7 @@ impl RadialMenuWindow {
     }
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
+        self.cursor_local = Some((x as f32, y as f32));
         let hit = self.hit_slice(x, y);
         if hit != self.hovered_slice {
             self.hovered_slice = hit;
@@ -299,7 +312,14 @@ impl RadialMenuWindow {
         let inner_r = INNER_R * s;
 
         let (ar, ag, ab) = self.accent.rgb();
-        let (c_top, _c_mid, c_bot, b_top, _b_bot, _) = self.bg_style.colors(self.bg_opacity.max(0.86));
+        let (_c0, c1, c2, _b_top, _b_bot, _, _) =
+            self.bg_style.resolved_gradient(self.bg_style_end, self.bg_opacity);
+        let circle_rect = D2D_RECT_F {
+            left: cx - outer_r,
+            top: cy - outer_r,
+            right: cx + outer_r,
+            bottom: cy + outer_r,
+        };
 
         unsafe {
             let rt = &self.rt;
@@ -311,47 +331,31 @@ impl RadialMenuWindow {
                 a: 0.0,
             }));
 
-            // 1. Soft outer drop shadow
-            for (spread, alpha) in [(9.0, 0.16), (4.0, 0.26)] {
-                if let Ok(sh) = rt.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: alpha,
+            // 1 & 2. Main Glass Ring base circle (supports all 12 styles, 2-color gradients,
+            //        Frosted and Liquid Glass refraction natively via shared chrome engine)
+            draw_surface(
+                rt,
+                Some(&self.d2d_factory),
+                &SurfaceSpec {
+                    rect: circle_rect,
+                    radius: outer_r,
+                    screen_rect: RECT {
+                        left: self.pos_x + circle_rect.left.round() as i32,
+                        top: self.pos_y + circle_rect.top.round() as i32,
+                        right: self.pos_x + circle_rect.right.round() as i32,
+                        bottom: self.pos_y + circle_rect.bottom.round() as i32,
                     },
-                    None,
-                ) {
-                    rt.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cy + 3.0 },
-                            radiusX: outer_r + spread,
-                            radiusY: outer_r + spread,
-                        },
-                        &sh,
-                    );
-                }
-            }
-
-            // 2. Main Glass Ring base circle
-            if let Ok(bg_b) = rt.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: (c_top[0] + c_bot[0]) * 0.5,
-                    g: (c_top[1] + c_bot[1]) * 0.5,
-                    b: (c_top[2] + c_bot[2]) * 0.5,
-                    a: 0.90,
+                    monitor_rect: self.monitor_rect,
+                    bg_style: self.bg_style,
+                    bg_style_end: self.bg_style_end,
+                    opacity: self.bg_opacity,
+                    accent_rgb: (ar, ag, ab),
+                    cursor_local: self.cursor_local,
+                    flush_top: false,
+                    draw_shadow: true,
                 },
                 None,
-            ) {
-                rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: cx, y: cy },
-                        radiusX: outer_r,
-                        radiusY: outer_r,
-                    },
-                    &bg_b,
-                );
-            }
+            );
 
             // 3. Hovered Wedge Highlight (crisp annular sector!)
             if let Some(idx) = self.hovered_slice {
@@ -427,7 +431,7 @@ impl RadialMenuWindow {
                 }
             }
 
-            // 4. Subtle radial divider spokes + outer specular rim
+            // 4. Subtle radial divider spokes (outer rim already drawn by draw_surface)
             if let Ok(div_b) = rt.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
                     r: 1.0,
@@ -454,27 +458,6 @@ impl RadialMenuWindow {
                         None,
                     );
                 }
-            }
-
-            if let Ok(rim_b) = rt.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: b_top[0],
-                    g: b_top[1],
-                    b: b_top[2],
-                    a: 0.36,
-                },
-                None,
-            ) {
-                rt.DrawEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: cx, y: cy },
-                        radiusX: outer_r - 0.5,
-                        radiusY: outer_r - 0.5,
-                    },
-                    &rim_b,
-                    1.2,
-                    None,
-                );
             }
 
             // 5. Slice Icons + compact labels
@@ -578,13 +561,16 @@ impl RadialMenuWindow {
                 }
             }
 
-            // 6. Center Hub (shows hovered action or `×` cancel)
+            // 6. Center Hub (shows hovered action or `×` cancel, harmonized with chosen bg style)
+            let hub_r = (c1[0] * 0.45 + c2[0] * 0.35).clamp(0.03, 0.22);
+            let hub_g = (c1[1] * 0.45 + c2[1] * 0.35).clamp(0.03, 0.24);
+            let hub_b = (c1[2] * 0.45 + c2[2] * 0.35).clamp(0.04, 0.28);
             if let Ok(hub_bg) = rt.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
-                    r: 0.05,
-                    g: 0.06,
-                    b: 0.08,
-                    a: 0.96,
+                    r: hub_r,
+                    g: hub_g,
+                    b: hub_b,
+                    a: (self.bg_opacity + 0.06).clamp(0.84, 0.96),
                 },
                 None,
             ) {

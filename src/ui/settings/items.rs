@@ -84,6 +84,7 @@ pub(super) enum BgTarget {
     TopIsland,
     StartMenu,
     AltTab,
+    RadialMenu,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -993,6 +994,15 @@ impl SettingsWindow {
 
     fn cards_strumenti(&self) -> Vec<CardDef> {
         let rad_on = self.config.radial_menu.enabled;
+        let rad_grad = self.config.radial_menu.bg_style_end.is_some();
+        let rad_swatch = if rad_grad && self.radial_bg_edit_right {
+            self.config
+                .radial_menu
+                .bg_style_end
+                .unwrap_or(self.config.radial_menu.bg_style)
+        } else {
+            self.config.radial_menu.bg_style
+        };
         let at_on = self.config.alt_tab.enabled;
         let ats = self.config.alt_tab.style;
         let ats_hint = match ats {
@@ -1044,6 +1054,15 @@ impl SettingsWindow {
                         desc: "Premi la rotella del mouse sul desktop per aprire le 6 scorciatoie circolari.",
                         value: rad_on,
                         enabled: true,
+                    },
+                    RowDef::Slider { id: SliderId::RadialOpacity, enabled: rad_on },
+                    RowDef::BgPicker {
+                        target: BgTarget::RadialMenu,
+                        supports_gradient: true,
+                        gradient_on: rad_grad,
+                        editing_right: self.radial_bg_edit_right,
+                        selected: rad_swatch,
+                        enabled: rad_on,
                     },
                     RowDef::RadialEditor { enabled: rad_on },
                     RowDef::ActionButtons {
@@ -1564,6 +1583,11 @@ impl SettingsWindow {
                 &mut self.config.start_menu.bg_style_end,
                 &mut self.start_bg_edit_right,
             ),
+            BgTarget::RadialMenu => (
+                self.config.radial_menu.bg_style,
+                &mut self.config.radial_menu.bg_style_end,
+                &mut self.radial_bg_edit_right,
+            ),
             BgTarget::AltTab => return,
         };
 
@@ -1618,6 +1642,13 @@ impl SettingsWindow {
             }
             BgTarget::AltTab => {
                 self.config.alt_tab.bg_style = style;
+            }
+            BgTarget::RadialMenu => {
+                if self.config.radial_menu.bg_style_end.is_some() && self.radial_bg_edit_right {
+                    self.config.radial_menu.bg_style_end = Some(style);
+                } else {
+                    self.config.radial_menu.bg_style = style;
+                }
             }
         }
         self.notify_owner(true);
@@ -1676,6 +1707,7 @@ impl SettingsWindow {
                 self.confirm_reset = false;
                 self.config.radial_menu = RadialMenuConfig::default();
                 self.config.appearance.radial_menu_enabled = true;
+                self.radial_bg_edit_right = false;
                 self.notify_owner(true);
                 self.render();
             }
@@ -1705,6 +1737,7 @@ impl SettingsWindow {
                 self.dock_bg_edit_right = false;
                 self.top_bg_edit_right = false;
                 self.start_bg_edit_right = false;
+                self.radial_bg_edit_right = false;
                 self.notify_owner(true);
                 self.render();
             }

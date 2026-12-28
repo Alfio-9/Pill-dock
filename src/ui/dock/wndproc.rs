@@ -921,10 +921,20 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                 let cy = lparam.0 as i32;
                 let slices = app.config.radial_menu.slices.clone();
                 let accent = app.config.appearance.effective_accent();
-                let bg_style = app.config.appearance.bg_style;
-                let bg_opacity = app.config.appearance.bg_opacity;
+                let bg_style = app.config.radial_menu.bg_style;
+                let bg_style_end = app.config.radial_menu.bg_style_end;
+                let bg_opacity = app.config.radial_menu.bg_opacity;
                 if let Some(rm) = &mut app.radial_menu {
-                    rm.open_at(cx, cy, slices, accent, bg_style, bg_opacity, app.monitor_rect);
+                    rm.open_at(
+                        cx,
+                        cy,
+                        slices,
+                        accent,
+                        bg_style,
+                        bg_style_end,
+                        bg_opacity,
+                        app.monitor_rect,
+                    );
                 }
             }
             LRESULT(0)
