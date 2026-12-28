@@ -65,7 +65,15 @@ All surfaces (Dock, Top Island, Pixel Perch, Start Menu, Radial Menu, Music Card
 - **12 Background Styles** *(supporting dual-stop gradients)*: `Obsidian`, `LiquidDark`, `LiquidLight`, `LiquidGlass`, `IceBlue`, `Frosted`, `Midnight`, `Emerald`, `Ocean`, `Crimson`, `Sakura`, `Amber`
 - **Dynamic Material You Accent**: Automatically extracts the dominant accent color from your active Windows wallpaper.
 
-> *Screenshots of themes and UI components coming soon in `docs/images/`.*
+| Obsidian Minimal | Ice Nord |
+| :---: | :---: |
+| ![Obsidian Minimal](docs/images/theme_obsidian.png) | ![Ice Nord](docs/images/theme_ice_nord.png) |
+| **Neon Violet** | **Liquid Glass** |
+| ![Neon Violet](docs/images/theme_neon_violet.png) | ![Liquid Glass](docs/images/theme_liquid_glass.png) |
+
+### Standalone Pill Task Manager (`pill-taskmgr`)
+
+![Pill Task Manager](docs/images/taskmgr.png)
 
 ---
 
