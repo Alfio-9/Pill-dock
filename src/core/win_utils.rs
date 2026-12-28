@@ -6,13 +6,130 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    VIRTUAL_KEY, VK_LWIN, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindow, SwitchToThisWindow, HWND_TOP,
+    IsWindowVisible, LoadCursorW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SwitchToThisWindow, HWND_TOP, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
 };
+
+pub const RESIZE_LEFT: u8 = 1;
+pub const RESIZE_RIGHT: u8 = 2;
+pub const RESIZE_TOP: u8 = 4;
+pub const RESIZE_BOTTOM: u8 = 8;
+
+/// Returns `true` while the Alt key (`VK_MENU`) is physically held (e.g. AutoHotkey Alt+Drag/Resize).
+#[inline]
+pub fn is_alt_pressed() -> bool {
+    unsafe { (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+/// Pure edge/corner hit-test for borderless layered panels.
+/// Returns a bitmask of `RESIZE_LEFT | RESIZE_RIGHT | RESIZE_TOP | RESIZE_BOTTOM`.
+pub fn hit_test_resize_edges(
+    fx: f32,
+    fy: f32,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    grab_px: f32,
+    corner_grip_px: f32,
+) -> u8 {
+    if fx < left - grab_px || fx > right + grab_px || fy < top - grab_px || fy > bottom + grab_px {
+        return 0;
+    }
+    if corner_grip_px > 0.0 && fx >= right - corner_grip_px && fy >= bottom - corner_grip_px {
+        return RESIZE_RIGHT | RESIZE_BOTTOM;
+    }
+    let mut edges = 0u8;
+    if fx <= left + grab_px {
+        edges |= RESIZE_LEFT;
+    } else if fx >= right - grab_px {
+        edges |= RESIZE_RIGHT;
+    }
+    if fy <= top + grab_px {
+        edges |= RESIZE_TOP;
+    } else if fy >= bottom - grab_px {
+        edges |= RESIZE_BOTTOM;
+    }
+    edges
+}
+
+/// Pure drag-delta solver for edge/corner resizing with exact min/max bounds clamping.
+/// Returns `(new_x, new_y, new_w, new_h)`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_resize_drag(
+    edges: u8,
+    start_x: i32,
+    start_y: i32,
+    start_w: i32,
+    start_h: i32,
+    dx: i32,
+    dy: i32,
+    min_w: i32,
+    max_w: i32,
+    min_h: i32,
+    max_h: i32,
+) -> (i32, i32, i32, i32) {
+    let mut nx = start_x;
+    let mut ny = start_y;
+    let mut nw = start_w;
+    let mut nh = start_h;
+
+    if (edges & RESIZE_RIGHT) != 0 {
+        nw = (start_w + dx).clamp(min_w, max_w);
+    } else if (edges & RESIZE_LEFT) != 0 {
+        nw = (start_w - dx).clamp(min_w, max_w);
+        nx = start_x + (start_w - nw);
+    }
+
+    if (edges & RESIZE_BOTTOM) != 0 {
+        nh = (start_h + dy).clamp(min_h, max_h);
+    } else if (edges & RESIZE_TOP) != 0 {
+        nh = (start_h - dy).clamp(min_h, max_h);
+        ny = start_y + (start_h - nh);
+    }
+
+    (nx, ny, nw, nh)
+}
+
+/// Applies the appropriate directional Win32 resize cursor for `edges` (or `IDC_ARROW` if `0`).
+pub fn apply_resize_cursor(edges: u8) -> bool {
+    let cursor_id = match edges {
+        e if e == (RESIZE_LEFT | RESIZE_TOP) || e == (RESIZE_RIGHT | RESIZE_BOTTOM) => IDC_SIZENWSE,
+        e if e == (RESIZE_RIGHT | RESIZE_TOP) || e == (RESIZE_LEFT | RESIZE_BOTTOM) => IDC_SIZENESW,
+        e if (e & (RESIZE_LEFT | RESIZE_RIGHT)) != 0 => IDC_SIZEWE,
+        e if (e & (RESIZE_TOP | RESIZE_BOTTOM)) != 0 => IDC_SIZENS,
+        _ => IDC_ARROW,
+    };
+    unsafe {
+        if let Ok(cur) = LoadCursorW(None, cursor_id) {
+            SetCursor(cur);
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the monitor rect containing `(x, y)` (falls back to primary monitor).
+pub fn monitor_rect_for_point(x: i32, y: i32) -> RECT {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            info.rcMonitor
+        } else {
+            primary_monitor_rect()
+        }
+    }
+}
 
 /// RAII re-entrancy guard preventing overlapping `&mut` borrows across
 /// Win32 modal loops (`TrackPopupMenu`), synchronous messages, and `WinEventHook` callbacks.
@@ -245,5 +362,39 @@ mod tests {
         }
         assert!(!FLAG.load(Ordering::Acquire));
         assert!(BusyGuard::try_enter(&FLAG).is_some());
+    }
+
+    #[test]
+    fn resize_edge_hit_test_and_drag_clamping_handle_all_corners_and_limits() {
+        let l = 16.0;
+        let t = 16.0;
+        let r = 236.0;
+        let b = 316.0;
+        assert_eq!(
+            hit_test_resize_edges(18.0, 18.0, l, t, r, b, 8.0, 14.0),
+            RESIZE_LEFT | RESIZE_TOP
+        );
+        assert_eq!(
+            hit_test_resize_edges(230.0, 310.0, l, t, r, b, 8.0, 14.0),
+            RESIZE_RIGHT | RESIZE_BOTTOM
+        );
+        assert_eq!(hit_test_resize_edges(120.0, 150.0, l, t, r, b, 8.0, 14.0), 0);
+        assert_eq!(hit_test_resize_edges(2.0, 150.0, l, t, r, b, 8.0, 14.0), 0);
+
+        // Dragging left edge rightwards past min_w clamps width and shifts x accurately
+        let (nx, ny, nw, nh) = apply_resize_drag(
+            RESIZE_LEFT | RESIZE_TOP,
+            100,
+            100,
+            220,
+            300,
+            120,
+            -50,
+            170,
+            420,
+            230,
+            560,
+        );
+        assert_eq!((nx, ny, nw, nh), (150, 50, 170, 350));
     }
 }

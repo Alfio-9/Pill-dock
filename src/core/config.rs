@@ -926,6 +926,10 @@ pub struct MusicCardConfig {
     pub x: Option<i32>,
     #[serde(default)]
     pub y: Option<i32>,
+    #[serde(default)]
+    pub width: Option<i32>,
+    #[serde(default)]
+    pub height: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1276,12 +1280,18 @@ impl Default for QuickLookConfig {
 pub struct TaskMgrConfig {
     #[serde(default = "default_true")]
     pub intercept_ctrl_shift_esc: bool,
+    #[serde(default)]
+    pub window_width: Option<i32>,
+    #[serde(default)]
+    pub window_height: Option<i32>,
 }
 
 impl Default for TaskMgrConfig {
     fn default() -> Self {
         Self {
             intercept_ctrl_shift_esc: true,
+            window_width: None,
+            window_height: None,
         }
     }
 }
@@ -1611,10 +1621,18 @@ mod tests {
     fn taskmgr_config_defaults_to_enabled_for_legacy_json() {
         let parsed: DockConfig = serde_json::from_str("{}").unwrap();
         assert!(parsed.taskmgr.intercept_ctrl_shift_esc);
+        assert!(parsed.taskmgr.window_width.is_none());
+        assert!(parsed.taskmgr.window_height.is_none());
+        assert!(parsed.music_card.width.is_none());
+        assert!(parsed.music_card.height.is_none());
 
-        let disabled: TaskMgrConfig =
-            serde_json::from_str(r#"{"intercept_ctrl_shift_esc":false}"#).unwrap();
+        let disabled: TaskMgrConfig = serde_json::from_str(
+            r#"{"intercept_ctrl_shift_esc":false,"window_width":960,"window_height":640}"#,
+        )
+        .unwrap();
         assert!(!disabled.intercept_ctrl_shift_esc);
+        assert_eq!(disabled.window_width, Some(960));
+        assert_eq!(disabled.window_height, Some(640));
     }
 
     #[test]

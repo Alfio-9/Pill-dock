@@ -145,6 +145,10 @@ impl TouchpadGestureTracker {
             return None;
         }
         let raw_data_ptr = hid.bRawData.as_ptr();
+        let raw_offset = (raw_data_ptr as usize).saturating_sub(buf.as_ptr() as usize);
+        if raw_offset.saturating_add(report_size) > copied as usize {
+            return None;
+        }
         let report = unsafe { std::slice::from_raw_parts(raw_data_ptr, report_size) };
         let preparsed = PHIDP_PREPARSED_DATA(cache.preparsed.as_ptr() as isize);
 

@@ -4,14 +4,14 @@
 //! open — enabling seamless arrow-key file switching without losing selection.
 //! Surface rendering delegates entirely to `crate::ui::chrome::draw_surface`.
 
-use crate::core::config::{AccentColor, BackgroundStyle};
+use crate::core::config::{AccentColor, BackgroundStyle, SurfaceMode};
 use crate::core::icons::IconData;
 use crate::core::layered::{trim_working_set, LayeredSurface};
 use crate::system::quicklook_loader::{
     format_file_size, QuickLookLoader, QuickLookPayload, QuickLookResult,
 };
 use crate::system::windows_tracker::launch_app;
-use crate::ui::chrome::{draw_surface, SurfaceSpec};
+use crate::ui::chrome::{draw_surface, global_surface_cfg, SurfaceSpec};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -672,6 +672,7 @@ impl QuickLookWindow {
         }
         let fx = x as f32;
         let fy = y as f32;
+        let prev_cur = self.cursor_local;
         self.cursor_local = Some((fx, fy));
 
         if self.dragging_scrollbar {
@@ -692,10 +693,16 @@ impl QuickLookWindow {
             HoverTarget::None
         };
 
-        if new_hover != self.hover {
+        let scfg = global_surface_cfg();
+        let spec_moved = scfg.mode == SurfaceMode::LiquidGlass
+            && scfg.cursor_specular
+            && prev_cur
+                .map(|(px, py)| (px - fx).abs() + (py - fy).abs() >= 4.0)
+                .unwrap_or(true);
+        if new_hover != self.hover || spec_moved {
             self.hover = new_hover;
+            self.render();
         }
-        self.render();
     }
 
     fn on_mouse_leave(&mut self) {

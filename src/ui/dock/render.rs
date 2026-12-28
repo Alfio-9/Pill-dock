@@ -33,6 +33,8 @@ impl DockApp {
             .ok()?
         };
         bitmap_cache.insert(item.key.clone(), bmp.clone());
+        // Drop raw CPU-side BGRA pixels once uploaded into Direct2D bitmap (cuts icon RAM in half)
+        icon_cache.remove(&item.key);
         Some(bmp)
     }
 

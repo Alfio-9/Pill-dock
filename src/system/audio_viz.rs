@@ -323,15 +323,19 @@ fn run_capture_session(
 
             if mono_buf.len() >= 64 {
                 let n = mono_buf.len() as f32;
+                // Apply Hann window once in O(N) instead of recomputing cos() inside all 12 bands
+                let inv_n = TAU / n;
+                for (k, sample) in mono_buf.iter_mut().enumerate() {
+                    let w = 0.5 * (1.0 - (inv_n * k as f32).cos());
+                    *sample *= w;
+                }
                 let mut raw_energy = 0.0_f32;
                 for i in 0..VIZ_BANDS {
                     let c = coeffs[i];
                     let mut s1 = 0.0_f32;
                     let mut s2 = 0.0_f32;
-                    for (k, &sample) in mono_buf.iter().enumerate() {
-                        // Hann window to avoid spectral leakage
-                        let w = 0.5 * (1.0 - (TAU * k as f32 / n).cos());
-                        let s0 = sample * w + c * s1 - s2;
+                    for &windowed in &mono_buf {
+                        let s0 = windowed + c * s1 - s2;
                         s2 = s1;
                         s1 = s0;
                     }

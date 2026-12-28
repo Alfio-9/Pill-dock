@@ -16,7 +16,7 @@ use windows::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON,
-    SHGFI_LARGEICON, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SHGFI_LARGEICON, SHGFI_SMALLICON, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetClassLongPtrW, GetIconInfo, SendMessageTimeoutW, GCLP_HICON, HICON, ICONINFO,
@@ -47,6 +47,15 @@ impl IconCache {
         self.entries.contains_key(key)
     }
 
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+
     pub fn get_or_load(
         &mut self,
         key: &str,
@@ -59,6 +68,32 @@ impl IconCache {
         }
         self.entries.get(key).and_then(|o| o.as_ref())
     }
+}
+
+/// Ultra-lightweight 16px/24px icon extraction via `SHGetFileInfoW(SHGFI_SMALLICON)` only.
+/// Avoids activating `IShellItemImageFactory` (`Windows.Storage.dll` / `CoreUIComponents.dll`)
+/// for high-count small-icon lists such as `pill-taskmgr`.
+pub fn extract_small_icon_fast(exe_path: &str) -> Option<IconData> {
+    if exe_path.is_empty() {
+        return None;
+    }
+    unsafe {
+        let wide = to_wide(exe_path);
+        let mut shfi = SHFILEINFOW::default();
+        let res = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut shfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_SMALLICON,
+        );
+        if res != 0 && !shfi.hIcon.is_invalid() {
+            let data = hicon_to_bgra(shfi.hIcon);
+            let _ = DestroyIcon(shfi.hIcon);
+            return data;
+        }
+    }
+    None
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -308,6 +343,9 @@ unsafe fn hbitmap_to_bgra(hbm_color: HBITMAP, hbm_mask: Option<HBITMAP>) -> Opti
     let width = bmp.bmWidth as u32;
     let height = bmp.bmHeight as u32;
     let hdc = CreateCompatibleDC(None);
+    if hdc.is_invalid() {
+        return None;
+    }
     let mut bi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,

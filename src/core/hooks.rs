@@ -181,15 +181,20 @@ pub unsafe extern "system" fn win_key_hook(
             let is_open = ALT_TAB_OPEN.load(Ordering::Acquire);
 
             if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && vk == VK_TAB.0 && alt_down {
-                let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                ALT_TAB_OPEN.store(true, Ordering::Release);
-                let _ = PostMessageW(
-                    dock_hwnd,
-                    WM_ALT_TAB_STEP,
-                    WPARAM(if shift { 1 } else { 0 }),
-                    LPARAM(0),
-                );
-                return LRESULT(1);
+                let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let win = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+                if !ctrl && !win {
+                    let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                    ALT_TAB_OPEN.store(true, Ordering::Release);
+                    let _ = PostMessageW(
+                        dock_hwnd,
+                        WM_ALT_TAB_STEP,
+                        WPARAM(if shift { 1 } else { 0 }),
+                        LPARAM(0),
+                    );
+                    return LRESULT(1);
+                }
             }
 
             if is_open {

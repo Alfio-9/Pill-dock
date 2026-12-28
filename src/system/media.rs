@@ -1,4 +1,5 @@
 use crate::core::icons::IconData;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Media::Control::{
@@ -57,30 +58,45 @@ pub enum MediaCommand {
 }
 
 pub struct MediaController {
+    enabled: Arc<AtomicBool>,
     state: Arc<Mutex<Option<MediaState>>>,
     tx: mpsc::Sender<MediaCommand>,
 }
 
 impl MediaController {
-    pub fn start() -> Self {
+    pub fn start(initial_enabled: bool) -> Self {
+        let enabled = Arc::new(AtomicBool::new(initial_enabled));
         let state = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::channel::<MediaCommand>();
+        let enabled_bg = Arc::clone(&enabled);
         let state_bg = Arc::clone(&state);
 
         std::thread::spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
-            media_worker_loop(state_bg, rx);
+            media_worker_loop(enabled_bg, state_bg, rx);
             unsafe {
                 CoUninitialize();
             }
         });
 
-        Self { state, tx }
+        Self { enabled, state, tx }
+    }
+
+    pub fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, Ordering::Relaxed);
+        if !on {
+            if let Ok(mut guard) = self.state.lock() {
+                *guard = None;
+            }
+        }
     }
 
     pub fn snapshot(&self) -> Option<MediaState> {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return None;
+        }
         self.state.lock().ok().and_then(|g| g.clone())
     }
 
@@ -90,6 +106,7 @@ impl MediaController {
 }
 
 fn media_worker_loop(
+    enabled: Arc<AtomicBool>,
     state: Arc<Mutex<Option<MediaState>>>,
     rx: mpsc::Receiver<MediaCommand>,
 ) {
@@ -98,7 +115,8 @@ fn media_worker_loop(
     let mut cached_art: Option<Arc<IconData>> = None;
 
     loop {
-        if manager.is_none() {
+        let is_on = enabled.load(Ordering::Relaxed);
+        if is_on && manager.is_none() {
             if let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
                 if let Ok(mgr) = op.get() {
                     manager = Some(mgr);
@@ -106,8 +124,15 @@ fn media_worker_loop(
             }
         }
 
-        // Handle any pending commands first
+        // Handle any pending commands first (works even when visual media UI is off)
         while let Ok(cmd) = rx.try_recv() {
+            if manager.is_none() {
+                if let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
+                    if let Ok(mgr) = op.get() {
+                        manager = Some(mgr);
+                    }
+                }
+            }
             if let Some(mgr) = &manager {
                 if let Ok(session) = mgr.GetCurrentSession() {
                     match cmd {
@@ -129,6 +154,48 @@ fn media_worker_loop(
                     }
                 }
             }
+        }
+
+        if !is_on {
+            last_track_key.clear();
+            cached_art = None;
+            match rx.recv_timeout(Duration::from_millis(600)) {
+                Ok(cmd) => {
+                    if manager.is_none() {
+                        if let Ok(op) =
+                            GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+                        {
+                            if let Ok(mgr) = op.get() {
+                                manager = Some(mgr);
+                            }
+                        }
+                    }
+                    if let Some(mgr) = &manager {
+                        if let Ok(session) = mgr.GetCurrentSession() {
+                            match cmd {
+                                MediaCommand::TogglePlayPause => {
+                                    if let Ok(op) = session.TryTogglePlayPauseAsync() {
+                                        let _ = op.get();
+                                    }
+                                }
+                                MediaCommand::Next => {
+                                    if let Ok(op) = session.TrySkipNextAsync() {
+                                        let _ = op.get();
+                                    }
+                                }
+                                MediaCommand::Previous => {
+                                    if let Ok(op) = session.TrySkipPreviousAsync() {
+                                        let _ = op.get();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            continue;
         }
 
         // Poll current SMTC session

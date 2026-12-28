@@ -9,7 +9,7 @@ use crate::system::lyrics::LyricsSnapshot;
 use crate::system::media::MediaState;
 use crate::system::sys_monitor::WeatherData;
 use crate::system::tray_apps::{list_running_tray_apps, terminate_process_by_pid, BgTrayApp};
-use crate::system::windows_tracker::{is_game_active, launch_app};
+use crate::system::windows_tracker::{is_fullscreen_active, is_game_active, launch_app};
 use crate::ui::chrome::{draw_surface, global_surface_cfg, SurfaceSpec};
 use crate::ui::popups::control_center::{
     read_battery_status, TOP_CMD_MEDIA_NEXT, TOP_CMD_MEDIA_PLAY_PAUSE, TOP_CMD_MEDIA_PREV,
@@ -509,25 +509,28 @@ impl PixelPerchNotch {
             self.last_hover_at = Some(Instant::now());
         }
 
+        let fs_auto_hide =
+            hide_on_fullscreen && is_fullscreen_active(ignore_hwnds, monitor_rect);
+
         let (want_hidden, want_expanded) = if self.banner.is_some() {
             (false, false)
+        } else if fs_auto_hide || self.mode == TopIslandMode::FullAutoHide {
+            let delay = hide_delay_ms.clamp(800, 3000) as u128;
+            let keep_alive = self
+                .last_hover_at
+                .map(|t| t.elapsed().as_millis() < delay)
+                .unwrap_or(false);
+            if self.popup_open {
+                (false, false)
+            } else if at_top_edge || (self.visible && over_notch) || keep_alive {
+                (false, true)
+            } else {
+                (true, false)
+            }
         } else {
             match self.mode {
                 TopIslandMode::AlwaysFull => (false, !self.popup_open),
-                TopIslandMode::FullAutoHide => {
-                    let delay = hide_delay_ms.clamp(800, 3000) as u128;
-                    let keep_alive = self
-                        .last_hover_at
-                        .map(|t| t.elapsed().as_millis() < delay)
-                        .unwrap_or(false);
-                    if self.popup_open {
-                        (false, false)
-                    } else if at_top_edge || (self.visible && over_notch) || keep_alive {
-                        (false, true)
-                    } else {
-                        (true, false)
-                    }
-                }
+                TopIslandMode::FullAutoHide => unreachable!(),
                 TopIslandMode::CompactClock => {
                     if over_notch {
                         (false, true)
@@ -563,9 +566,9 @@ impl PixelPerchNotch {
             return;
         }
 
-        // Keep gentle equalizer animating while music is playing & notch is compact
+        // Keep gentle equalizer animating only while music is playing & notch is compact
         let playing = self.media.as_ref().map(|m| m.is_playing).unwrap_or(false);
-        if playing && !self.target_hidden {
+        if playing && !self.target_hidden && self.expand_t < 0.98 {
             self.ensure_anim_timer();
         } else if (clock_changed || style_changed) && self.visible {
             self.render();
@@ -694,9 +697,9 @@ impl PixelPerchNotch {
             active = true;
         }
 
-        // 4. Subtle equalizer wave when playing
+        // 4. Subtle equalizer wave only when playing & compact bar is visible
         let playing = self.media.as_ref().map(|m| m.is_playing).unwrap_or(false);
-        if playing && !self.target_hidden && self.visible {
+        if playing && !self.target_hidden && self.visible && self.expand_t < 0.98 {
             self.eq_phase = (self.eq_phase + 0.14) % (std::f32::consts::TAU);
             active = true;
         }

@@ -481,6 +481,8 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                         app.config.music_card.detached = mc.detached;
                         app.config.music_card.x = Some(mc.pos_x);
                         app.config.music_card.y = Some(mc.pos_y);
+                        app.config.music_card.width = Some(mc.card_w);
+                        app.config.music_card.height = Some(mc.card_h);
                         let _ = app.config.save();
                     }
                     app.sync_settings_window();
@@ -845,15 +847,22 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
             if let Some(st) = &app.settings {
                 let prev = app.config.clone();
                 let mut new_cfg = st.config.clone();
-                // Preserve live dock-owned list & runtime coords
+                let is_reset = wparam.0 == 2;
+                // Preserve live dock-owned list & runtime coords unless doing a full reset
                 new_cfg.pinned = app.config.pinned.clone();
-                new_cfg.music_card.x = app.config.music_card.x;
-                new_cfg.music_card.y = app.config.music_card.y;
+                if !is_reset {
+                    new_cfg.music_card.x = app.config.music_card.x;
+                    new_cfg.music_card.y = app.config.music_card.y;
+                    new_cfg.music_card.width = app.config.music_card.width;
+                    new_cfg.music_card.height = app.config.music_card.height;
+                } else if let Some(mc) = &mut app.music_card {
+                    mc.set_saved_size(new_cfg.music_card.width, new_cfg.music_card.height);
+                }
                 new_cfg.music_card.detached =
                     new_cfg.appearance.show_music_pill
                         && new_cfg.music_card.position == MusicPosition::Floating;
                 app.config = new_cfg;
-                app.apply_live_config(&prev, wparam.0 == 1);
+                app.apply_live_config(&prev, wparam.0 >= 1);
             }
             LRESULT(0)
         }
@@ -965,11 +974,7 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                             let bg_style = app.config.top_island.bg_style;
                             let bg_style_end = app.config.top_island.bg_style_end;
                             let bg_opacity = app.config.top_island.bg_opacity;
-                            let (ax, ty) = app
-                                .top_island
-                                .as_ref()
-                                .map(|ti| (ti.anchor_center_x(), ti.bottom_y()))
-                                .unwrap_or((app.monitor_rect.right / 2, 46));
+                            let (ax, ty) = app.active_top_anchor();
                             if let Some(cc) = &mut app.control_center {
                                 cc.toggle(
                                     accent,
@@ -980,6 +985,8 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                                     ty,
                                     app.monitor_rect,
                                 );
+                                let open = cc.is_visible();
+                                app.set_active_top_popup_open(open);
                             }
                         }
                         RadialAction::Screenshot => launch_app("ms-screenclip:", ""),
@@ -1003,7 +1010,13 @@ pub(super) unsafe extern "system" fn dock_wnd_proc(
                                 "shell:::{3080F90D-D7AD-11D9-BD98-0000947B0057}",
                             );
                         }
-                        RadialAction::TaskManager => launch_app("taskmgr.exe", ""),
+                        RadialAction::TaskManager => {
+                            if app.config.taskmgr.intercept_ctrl_shift_esc {
+                                launch_pill_taskmgr();
+                            } else {
+                                launch_app("taskmgr.exe", "");
+                            }
+                        }
                     }
                 }
             }

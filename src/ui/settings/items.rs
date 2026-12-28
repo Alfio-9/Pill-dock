@@ -1738,7 +1738,7 @@ impl SettingsWindow {
                 self.top_bg_edit_right = false;
                 self.start_bg_edit_right = false;
                 self.radial_bg_edit_right = false;
-                self.notify_owner(true);
+                self.notify_owner_reset();
                 self.render();
             }
         }

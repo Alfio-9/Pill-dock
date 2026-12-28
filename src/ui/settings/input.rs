@@ -21,23 +21,13 @@ impl SettingsWindow {
         } else {
             self.hover_resize_edges
         };
-        let cursor_id = match edges {
-            e if e == (RESIZE_L | RESIZE_T) || e == (RESIZE_R | RESIZE_B) => IDC_SIZENWSE,
-            e if e == (RESIZE_R | RESIZE_T) || e == (RESIZE_L | RESIZE_B) => IDC_SIZENESW,
-            e if (e & (RESIZE_L | RESIZE_R)) != 0 => IDC_SIZEWE,
-            e if (e & (RESIZE_T | RESIZE_B)) != 0 => IDC_SIZENS,
-            _ => IDC_ARROW,
-        };
-        unsafe {
-            if let Ok(cur) = LoadCursorW(None, cursor_id) {
-                SetCursor(cur);
-                return true;
-            }
-        }
-        false
+        apply_resize_cursor(edges)
     }
 
     pub(super) fn on_left_down(&mut self, x: i32, y: i32) {
+        if is_alt_pressed() {
+            return;
+        }
         let fx = x as f32;
         let fy = y as f32;
 
@@ -205,24 +195,19 @@ impl SettingsWindow {
                 let dx = pt.x - self.resize_start_mouse.x;
                 let dy = pt.y - self.resize_start_mouse.y;
 
-                let mut new_x = self.resize_start_x;
-                let mut new_y = self.resize_start_y;
-                let mut new_w = self.resize_start_w;
-                let mut new_h = self.resize_start_h;
-
-                if (self.resizing_edges & RESIZE_R) != 0 {
-                    new_w = (self.resize_start_w + dx).clamp(MIN_PANEL_W, MAX_PANEL_W);
-                } else if (self.resizing_edges & RESIZE_L) != 0 {
-                    new_w = (self.resize_start_w - dx).clamp(MIN_PANEL_W, MAX_PANEL_W);
-                    new_x = self.resize_start_x + (self.resize_start_w - new_w);
-                }
-
-                if (self.resizing_edges & RESIZE_B) != 0 {
-                    new_h = (self.resize_start_h + dy).clamp(MIN_PANEL_H, MAX_PANEL_H);
-                } else if (self.resizing_edges & RESIZE_T) != 0 {
-                    new_h = (self.resize_start_h - dy).clamp(MIN_PANEL_H, MAX_PANEL_H);
-                    new_y = self.resize_start_y + (self.resize_start_h - new_h);
-                }
+                let (new_x, new_y, new_w, new_h) = apply_resize_drag(
+                    self.resizing_edges,
+                    self.resize_start_x,
+                    self.resize_start_y,
+                    self.resize_start_w,
+                    self.resize_start_h,
+                    dx,
+                    dy,
+                    MIN_PANEL_W,
+                    MAX_PANEL_W,
+                    MIN_PANEL_H,
+                    MAX_PANEL_H,
+                );
 
                 if new_w != self.panel_w
                     || new_h != self.panel_h

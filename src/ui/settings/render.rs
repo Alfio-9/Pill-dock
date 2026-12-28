@@ -280,7 +280,7 @@ impl SettingsWindow {
 
             // 9. Subtle bottom-right resize grip
             let grip_active =
-                (self.resizing_edges | self.hover_resize_edges) == (RESIZE_R | RESIZE_B);
+                (self.resizing_edges | self.hover_resize_edges) == (RESIZE_RIGHT | RESIZE_BOTTOM);
             let grip_brush = if grip_active {
                 &pal.accent
             } else {

@@ -64,6 +64,7 @@ pub struct OsdWindow {
     audio_ep: Option<IAudioEndpointVolume>,
     last_vol: Option<(i32, bool)>,
     last_bright: Option<i32>,
+    was_enabled: bool,
 
     kind: OsdKind,
     accent: AccentColor,
@@ -116,6 +117,7 @@ impl OsdWindow {
             audio_ep: acquire_audio_endpoint(),
             last_vol: None,
             last_bright: None,
+            was_enabled: true,
             kind: OsdKind::Volume,
             accent: AccentColor::Ice,
             bg_style: BackgroundStyle::Obsidian,
@@ -178,9 +180,21 @@ impl OsdWindow {
     pub fn poll(&mut self, enabled: bool, accent: AccentColor, monitor_rect: RECT) {
         self.accent = accent;
         if !enabled {
+            self.was_enabled = false;
             if self.visible {
                 self.hide();
             }
+            // Silently keep mute status accurate for Top Island / PixelPerch without showing OSD
+            if let Some(v) = self.read_volume() {
+                self.last_vol = Some(v);
+            }
+            return;
+        }
+        if !self.was_enabled {
+            // Re-seed baselines on re-enable so toggling OSD ON never fires a stale popup
+            self.was_enabled = true;
+            self.last_vol = self.read_volume();
+            self.last_bright = query_lcd_brightness();
             return;
         }
 

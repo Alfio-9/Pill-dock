@@ -940,10 +940,13 @@ impl TopIslandWindow {
                 }
                 self.prev_bt_connected = cur_bt;
             }
-        } else if let Some(ev) = &self.active_event {
-            if ev.kind != EventKind::WinNotification && ev.kind != EventKind::TimerDone {
-                self.active_event = None;
-                event_changed = true;
+        } else {
+            self.events_initialized = false;
+            if let Some(ev) = &self.active_event {
+                if ev.kind != EventKind::WinNotification && ev.kind != EventKind::TimerDone {
+                    self.active_event = None;
+                    event_changed = true;
+                }
             }
         }
 

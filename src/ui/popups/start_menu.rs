@@ -360,6 +360,8 @@ impl StartMenuWindow {
             self.cursor_local = None;
             self.surface = None;
             self.bitmap_cache.clear();
+            self.bitmap_cache.shrink_to_fit();
+            self.icon_cache.clear();
             trim_working_set();
         }
     }

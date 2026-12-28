@@ -18,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::{s, w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, GlobalFree, FILETIME, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -502,10 +502,13 @@ impl TelemetryCollector {
             (0.0, 0.0)
         };
 
-        // 3b. GPU + VRAM (lazy-initialized & sampled ONLY when Performance tab is active!)
+        // 3b. GPU + VRAM (lazy-initialized on Performance tab, released immediately when leaving it)
         let gpu_sample = if mode == CollectorMode::Performance {
             self.gpu_probe.get_or_insert_with(GpuProbe::new).sample()
         } else {
+            if self.gpu_probe.is_some() {
+                self.gpu_probe = None;
+            }
             Default::default()
         };
 
@@ -800,12 +803,16 @@ pub fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
         };
         let ptr = GlobalLock(hmem) as *mut u16;
         if ptr.is_null() {
+            let _ = GlobalFree(hmem);
             let _ = CloseClipboard();
             return false;
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
         let _ = GlobalUnlock(hmem);
         let ok = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)).is_ok();
+        if !ok {
+            let _ = GlobalFree(hmem);
+        }
         let _ = CloseClipboard();
         ok
     }

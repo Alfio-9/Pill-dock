@@ -11,9 +11,12 @@ mod model;
 mod render;
 
 use crate::core::config::{AccentColor, BackgroundStyle, DockConfig};
-use crate::core::icons::IconCache;
+use crate::core::icons::extract_small_icon_fast;
 use crate::core::layered::{create_shared_dc_rt, trim_working_set, LayeredSurface};
-use crate::core::win_utils::primary_monitor_rect;
+use crate::core::win_utils::{
+    apply_resize_cursor, apply_resize_drag, hit_test_resize_edges, is_alt_pressed,
+    monitor_rect_for_point, primary_monitor_rect,
+};
 use crate::system::taskmgr_engine::{
     copy_text_to_clipboard, is_process_elevated, open_file_location, restart_self_as_admin,
     set_process_priority, terminate_process, CollectorMode, ProcessPriority, RefreshRate,
@@ -53,13 +56,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, FindWindowW, GetCursorPos, GetWindowLongPtrW, KillTimer,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SIZE_MINIMIZED, SW_MINIMIZE, SW_SHOW, WM_APP, WM_CHAR,
-    WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, FindWindowW, GetCursorPos, GetWindowLongPtrW, IsIconic,
+    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, MINMAXINFO,
+    SIZE_MINIMIZED, SWP_NOMOVE, SWP_NOSIZE, SW_MINIMIZE, SW_SHOW, WINDOWPOS, WM_APP, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER,
+    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
 };
 
 pub const TASKMGR_CLASS_NAME: windows::core::PCWSTR = w!("PillDockTaskMgrClass");
@@ -68,6 +72,7 @@ const WM_TASKMGR_LOCKS_READY: u32 = WM_APP + 2;
 pub const WM_TASKMGR_RELOAD_THEME: u32 = WM_APP + 3;
 const TIMER_LAZY_ICONS: usize = 1;
 const TIMER_TOAST_CLEAR: usize = 2;
+const TIMER_SAVE_BOUNDS: usize = 3;
 
 /// Notifies an open standalone `pill-taskmgr.exe` window to reload theme/surface/accent live.
 pub fn notify_taskmgr_theme_changed() {
@@ -81,21 +86,14 @@ pub fn notify_taskmgr_theme_changed() {
 }
 
 pub(super) const SHADOW_PAD: i32 = 16;
-pub(super) const HEADER_H: f32 = 52.0;
-pub(super) const COL_HDR_H: f32 = 32.0;
-pub(super) const ROW_H: f32 = 34.0;
-pub(super) const FOOTER_H: f32 = 42.0;
-pub(super) const DRAWER_W: f32 = 272.0;
-pub(super) const MIN_W: i32 = 760;
-pub(super) const MIN_H: i32 = 500;
+pub(super) const COL_HDR_H: f32 = 30.0;
+pub(super) const FOOTER_H: f32 = 40.0;
+pub(super) const MIN_W: i32 = 720;
+pub(super) const MIN_H: i32 = 460;
 pub(super) const CTX_W: f32 = 244.0;
 pub(super) const CTX_ROW_H: f32 = 30.0;
 pub(super) const CTX_PAD: f32 = 6.0;
-
-const RESIZE_L: u8 = 1;
-const RESIZE_R: u8 = 2;
-const RESIZE_T: u8 = 4;
-const RESIZE_B: u8 = 8;
+const RESIZE_GRAB: f32 = 8.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TaskMgrTab {
@@ -263,6 +261,7 @@ pub(super) struct HitRects {
 pub struct TaskMgrWindow {
     pub hwnd: HWND,
     pub(super) d2d_factory: ID2D1Factory,
+    pub(super) dwrite: IDWriteFactory,
     pub(super) rt: ID2D1DCRenderTarget,
     pub(super) brushes: TaskMgrBrushes,
     pub(super) title_fmt: IDWriteTextFormat,
@@ -274,13 +273,14 @@ pub struct TaskMgrWindow {
     pub(super) muted_fmt: IDWriteTextFormat,
     pub(super) small_fmt: IDWriteTextFormat,
     pub(super) card_val_fmt: IDWriteTextFormat,
+    pub(super) last_ui_scale: f32,
 
     pub(super) surface: Option<LayeredSurface>,
     pub(super) chrome_backdrop: Option<LayeredSurface>,
     pub(super) chrome_key: (i32, i32, i32, i32, bool),
 
-    pub(super) icon_cache: IconCache,
-    pub(super) bitmap_cache: HashMap<String, ID2D1Bitmap>,
+    /// Single-copy small-icon bitmap cache (`None` caches negative lookups so we never re-query).
+    pub(super) bitmap_cache: HashMap<String, Option<ID2D1Bitmap>>,
 
     pub(super) engine: Option<TaskMgrEngine>,
     pub(super) snap: Arc<TaskMgrSnapshot>,
@@ -331,8 +331,10 @@ pub struct TaskMgrWindow {
     drag_off_x: i32,
     drag_off_y: i32,
     resizing_edges: u8,
+    hover_resize_edges: u8,
     resize_start_mouse: POINT,
     resize_start_bounds: (i32, i32, i32, i32),
+    pub(super) in_internal_present: bool,
     dragging_scrollbar: bool,
     drag_scroll_off: f32,
 
@@ -361,46 +363,35 @@ impl TaskMgrWindow {
         let (ar, ag, ab) = accent.rgb();
         let brushes = unsafe { TaskMgrBrushes::create(&rt, ar, ag, ab)? };
 
-        let make_fmt = |family, size: f32, weight, align| unsafe {
-            let f = dwrite.CreateTextFormat(
-                family,
-                None,
-                weight,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                size,
-                w!("it-IT"),
-            )?;
-            let _ = f.SetTextAlignment(align);
-            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            Ok::<_, windows::core::Error>(f)
-        };
-
-        let ui = w!("Segoe UI Variable Text");
-        let mono = w!("Cascadia Mono");
-
-        let title_fmt = make_fmt(ui, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?;
-        let tab_fmt = make_fmt(ui, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?;
-        let col_fmt = make_fmt(ui, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?;
-        let col_right_fmt = make_fmt(ui, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-        let row_fmt = make_fmt(ui, 13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?;
-        let row_num_fmt = make_fmt(mono, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-        let muted_fmt = make_fmt(ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?;
-        let small_fmt = make_fmt(ui, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?;
-        let card_val_fmt = make_fmt(ui, 24.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?;
-
         let mon = primary_monitor_rect();
         let mw = (mon.right - mon.left).max(1024);
         let mh = (mon.bottom - mon.top).max(720);
-        let panel_w = ((mw as f32 * 0.60).round() as i32).clamp(880, 1140);
-        let panel_h = ((mh as f32 * 0.70).round() as i32).clamp(580, 780);
+        let default_w = ((mw as f32 * 0.60).round() as i32).clamp(880, 1140);
+        let default_h = ((mh as f32 * 0.70).round() as i32).clamp(580, 780);
+        let max_w = (mw - 16).max(MIN_W);
+        let max_h = (mh - 16).max(MIN_H);
+        let panel_w = cfg.taskmgr.window_width.unwrap_or(default_w).clamp(MIN_W, max_w);
+        let panel_h = cfg.taskmgr.window_height.unwrap_or(default_h).clamp(MIN_H, max_h);
         let pos_x = mon.left + (mw - panel_w) / 2 - SHADOW_PAD;
         let pos_y = mon.top + (mh - panel_h) / 2 - SHADOW_PAD;
+
+        let init_scale = Self::compute_ui_scale(panel_w, panel_h);
+        let (
+            title_fmt,
+            tab_fmt,
+            col_fmt,
+            col_right_fmt,
+            row_fmt,
+            row_num_fmt,
+            muted_fmt,
+            small_fmt,
+            card_val_fmt,
+        ) = Self::create_text_formats(&dwrite, init_scale)?;
 
         let mut win = Box::new(Self {
             hwnd: HWND(std::ptr::null_mut()),
             d2d_factory,
+            dwrite,
             rt,
             brushes,
             title_fmt,
@@ -412,10 +403,10 @@ impl TaskMgrWindow {
             muted_fmt,
             small_fmt,
             card_val_fmt,
+            last_ui_scale: init_scale,
             surface: None,
             chrome_backdrop: None,
             chrome_key: (0, 0, 0, 0, false),
-            icon_cache: IconCache::new(),
             bitmap_cache: HashMap::new(),
             engine: None,
             snap: Arc::new(TaskMgrSnapshot::default()),
@@ -461,8 +452,10 @@ impl TaskMgrWindow {
             drag_off_x: 0,
             drag_off_y: 0,
             resizing_edges: 0,
+            hover_resize_edges: 0,
             resize_start_mouse: POINT::default(),
             resize_start_bounds: (pos_x, pos_y, panel_w, panel_h),
+            in_internal_present: false,
             dragging_scrollbar: false,
             drag_scroll_off: 0.0,
             hit_rects: HitRects {
@@ -520,6 +513,120 @@ impl TaskMgrWindow {
         Ok(win)
     }
 
+    pub(super) fn compute_ui_scale(panel_w: i32, panel_h: i32) -> f32 {
+        ((panel_w as f32 / 1020.0).min(panel_h as f32 / 680.0)).clamp(0.86, 1.20)
+    }
+
+    pub(super) fn ui_scale(&self) -> f32 {
+        Self::compute_ui_scale(self.panel_w, self.panel_h)
+    }
+
+    pub(super) fn header_height(&self) -> f32 {
+        (52.0 * self.ui_scale()).round().clamp(44.0, 58.0)
+    }
+
+    pub(super) fn row_height(&self) -> f32 {
+        (34.0 * self.ui_scale()).round().clamp(30.0, 40.0)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn create_text_formats(
+        dwrite: &IDWriteFactory,
+        scale: f32,
+    ) -> windows::core::Result<(
+        IDWriteTextFormat,
+        IDWriteTextFormat,
+        IDWriteTextFormat,
+        IDWriteTextFormat,
+        IDWriteTextFormat,
+        IDWriteTextFormat,
+        IDWriteTextFormat,
+        IDWriteTextFormat,
+        IDWriteTextFormat,
+    )> {
+        let make_fmt = |family, size: f32, weight, align| unsafe {
+            let f = dwrite.CreateTextFormat(
+                family,
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("it-IT"),
+            )?;
+            let _ = f.SetTextAlignment(align);
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            Ok::<_, windows::core::Error>(f)
+        };
+        let ui = w!("Segoe UI Variable Text");
+        let mono = w!("Cascadia Mono");
+        Ok((
+            make_fmt(ui, (15.0 * scale).clamp(13.0, 18.0), DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+            make_fmt(ui, (12.5 * scale).clamp(11.0, 15.0), DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+            make_fmt(ui, (12.0 * scale).clamp(10.5, 14.5), DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+            make_fmt(ui, (12.0 * scale).clamp(10.5, 14.5), DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+            make_fmt(ui, (13.0 * scale).clamp(11.5, 15.5), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+            make_fmt(mono, (12.0 * scale).clamp(10.5, 14.5), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+            make_fmt(ui, (12.0 * scale).clamp(10.5, 14.0), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+            make_fmt(ui, (11.0 * scale).clamp(9.8, 13.0), DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+            make_fmt(ui, (24.0 * scale).clamp(19.0, 29.0), DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+        ))
+    }
+
+    pub(super) fn ensure_text_formats(&mut self, scale: f32) {
+        if (scale - self.last_ui_scale).abs() < 0.04 {
+            return;
+        }
+        if let Ok((t, tab, c, cr, r, rn, m, s, cv)) = Self::create_text_formats(&self.dwrite, scale)
+        {
+            self.title_fmt = t;
+            self.tab_fmt = tab;
+            self.col_fmt = c;
+            self.col_right_fmt = cr;
+            self.row_fmt = r;
+            self.row_num_fmt = rn;
+            self.muted_fmt = m;
+            self.small_fmt = s;
+            self.card_val_fmt = cv;
+            self.last_ui_scale = scale;
+        }
+    }
+
+    fn max_panel_bounds(&self) -> (i32, i32) {
+        let mon = monitor_rect_for_point(
+            self.pos_x + self.panel_w / 2,
+            self.pos_y + self.panel_h / 2,
+        );
+        let mw = (mon.right - mon.left).max(1920);
+        let mh = (mon.bottom - mon.top).max(1080);
+        (mw.max(MIN_W), mh.max(MIN_H))
+    }
+
+    fn schedule_save_window_size(&self) {
+        unsafe {
+            SetTimer(self.hwnd, TIMER_SAVE_BOUNDS, 300, None);
+        }
+    }
+
+    fn save_window_size_to_config(&mut self) {
+        if self.maximized {
+            return;
+        }
+        let mut cfg = DockConfig::load_or_create();
+        if cfg.taskmgr.window_width == Some(self.panel_w)
+            && cfg.taskmgr.window_height == Some(self.panel_h)
+        {
+            return;
+        }
+        cfg.taskmgr.window_width = Some(self.panel_w);
+        cfg.taskmgr.window_height = Some(self.panel_h);
+        if cfg.save().is_ok() {
+            // Sync mtime so our own write doesn't trigger a redundant theme reload
+            self.config_mtime = fs::metadata(&self.config_path).and_then(|m| m.modified()).ok();
+        }
+    }
+
     pub(super) fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
         unsafe {
@@ -530,6 +637,7 @@ impl TaskMgrWindow {
     fn apply_theme_from_config(&mut self) {
         self.config_mtime = fs::metadata(&self.config_path).and_then(|m| m.modified()).ok();
         let cfg = DockConfig::load_or_create();
+        crate::ui::chrome::invalidate_wallpaper_backdrop();
         set_global_surface_cfg(cfg.appearance.surface_cfg());
         self.wallpaper_watcher.poll(
             cfg.appearance.wallpaper_accent_enabled,
@@ -604,7 +712,7 @@ impl TaskMgrWindow {
         };
         let vp_h = (self.hit_rects.list_viewport.bottom - self.hit_rects.list_viewport.top)
             .max(120.0);
-        let total = count as f32 * ROW_H + 8.0;
+        let total = count as f32 * self.row_height() + 8.0;
         (total - vp_h).max(0.0)
     }
 
@@ -640,24 +748,77 @@ impl TaskMgrWindow {
         }
         let ox = SHADOW_PAD as f32;
         let oy = SHADOW_PAD as f32;
-        let r = ox + self.panel_w as f32;
-        let b = oy + self.panel_h as f32;
-        let m = 7.0;
-        if fx < ox - m || fx > r + m || fy < oy - m || fy > b + m {
-            return 0;
+        hit_test_resize_edges(
+            fx,
+            fy,
+            ox,
+            oy,
+            ox + self.panel_w as f32,
+            oy + self.panel_h as f32,
+            RESIZE_GRAB,
+            16.0,
+        )
+    }
+
+    fn on_set_cursor(&self) -> bool {
+        let edges = if self.resizing_edges != 0 {
+            self.resizing_edges
+        } else {
+            self.hover_resize_edges
+        };
+        apply_resize_cursor(edges)
+    }
+
+    fn on_get_minmax_info(&self, mmi: &mut MINMAXINFO) {
+        mmi.ptMinTrackSize.x = MIN_W + SHADOW_PAD * 2;
+        mmi.ptMinTrackSize.y = MIN_H + SHADOW_PAD * 2;
+    }
+
+    fn on_window_pos_changing(&self, wp: &mut WINDOWPOS) {
+        if self.in_internal_present {
+            return;
         }
-        let mut e = 0u8;
-        if (fx - ox).abs() <= m {
-            e |= RESIZE_L;
-        } else if (fx - r).abs() <= m {
-            e |= RESIZE_R;
+        if (wp.flags.0 & SWP_NOSIZE.0) == 0 {
+            wp.cx = wp.cx.max(MIN_W + SHADOW_PAD * 2);
+            wp.cy = wp.cy.max(MIN_H + SHADOW_PAD * 2);
         }
-        if (fy - oy).abs() <= m {
-            e |= RESIZE_T;
-        } else if (fy - b).abs() <= m {
-            e |= RESIZE_B;
+    }
+
+    fn on_window_pos_changed(&mut self, wp: &WINDOWPOS) {
+        if self.in_internal_present || unsafe { IsIconic(self.hwnd).as_bool() } {
+            return;
         }
-        e
+        let mut pos_changed = false;
+        let mut size_changed = false;
+
+        if (wp.flags.0 & SWP_NOMOVE.0) == 0 && (wp.x != self.pos_x || wp.y != self.pos_y) {
+            self.pos_x = wp.x;
+            self.pos_y = wp.y;
+            self.monitor_rect = monitor_rect_for_point(
+                self.pos_x + self.panel_w / 2,
+                self.pos_y + self.panel_h / 2,
+            );
+            self.chrome_backdrop = None;
+            pos_changed = true;
+        }
+        if (wp.flags.0 & SWP_NOSIZE.0) == 0 && wp.cx > 0 && wp.cy > 0 {
+            let nw = (wp.cx - SHADOW_PAD * 2).max(MIN_W);
+            let nh = (wp.cy - SHADOW_PAD * 2).max(MIN_H);
+            if nw != self.panel_w || nh != self.panel_h {
+                self.panel_w = nw;
+                self.panel_h = nh;
+                self.maximized = false;
+                self.surface = None;
+                self.chrome_backdrop = None;
+                size_changed = true;
+            }
+        }
+        if pos_changed || size_changed {
+            self.render();
+        }
+        if size_changed {
+            self.schedule_save_window_size();
+        }
     }
 
     fn hit_test_perf_chart(&self, fx: f32, fy: f32) -> Option<(usize, usize)> {
@@ -808,7 +969,7 @@ impl TaskMgrWindow {
             if Self::rect_contains(hr.list_viewport, fx, fy) {
                 let rel_y = fy - hr.list_viewport.top + self.scroll_y;
                 if rel_y >= 0.0 {
-                    let row = (rel_y / ROW_H) as usize;
+                    let row = (rel_y / self.row_height()) as usize;
                     if let Some(r) = self.rows.get(row) {
                         if matches!(r, ProcessRow::Group { .. })
                             && fx <= hr.list_viewport.left + 26.0
@@ -852,7 +1013,10 @@ impl TaskMgrWindow {
     }
 
     fn toggle_maximize(&mut self) {
-        self.monitor_rect = primary_monitor_rect();
+        self.monitor_rect = monitor_rect_for_point(
+            self.pos_x + self.panel_w / 2,
+            self.pos_y + self.panel_h / 2,
+        );
         if self.maximized {
             let (x, y, w, h) = self.restore_bounds;
             self.pos_x = x;
@@ -898,22 +1062,20 @@ impl TaskMgrWindow {
                 let dx = pt.x - self.resize_start_mouse.x;
                 let dy = pt.y - self.resize_start_mouse.y;
                 let (sx, sy, sw, sh) = self.resize_start_bounds;
-                let mut nx = sx;
-                let mut ny = sy;
-                let mut nw = sw;
-                let mut nh = sh;
-                if (self.resizing_edges & RESIZE_R) != 0 {
-                    nw = (sw + dx).clamp(MIN_W, 1800);
-                } else if (self.resizing_edges & RESIZE_L) != 0 {
-                    nw = (sw - dx).clamp(MIN_W, 1800);
-                    nx = sx + (sw - nw);
-                }
-                if (self.resizing_edges & RESIZE_B) != 0 {
-                    nh = (sh + dy).clamp(MIN_H, 1200);
-                } else if (self.resizing_edges & RESIZE_T) != 0 {
-                    nh = (sh - dy).clamp(MIN_H, 1200);
-                    ny = sy + (sh - nh);
-                }
+                let (max_w, max_h) = self.max_panel_bounds();
+                let (nx, ny, nw, nh) = apply_resize_drag(
+                    self.resizing_edges,
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    dx,
+                    dy,
+                    MIN_W,
+                    max_w,
+                    MIN_H,
+                    max_h,
+                );
                 if nx != self.pos_x || ny != self.pos_y || nw != self.panel_w || nh != self.panel_h
                 {
                     if nw != self.panel_w || nh != self.panel_h {
@@ -936,7 +1098,9 @@ impl TaskMgrWindow {
                 self.pos_x = pt.x - self.drag_off_x;
                 self.pos_y = pt.y - self.drag_off_y;
                 if let Some(surf) = &self.surface {
+                    self.in_internal_present = true;
                     surf.present(self.hwnd, self.pos_x, self.pos_y);
+                    self.in_internal_present = false;
                 }
             }
             return;
@@ -956,24 +1120,20 @@ impl TaskMgrWindow {
             return;
         }
 
-        // Update resize cursor
+        // Update resize cursor cleanly without triggering full redraws
         let edges = self.detect_resize_edges(fx, fy);
-        let cur_id = match edges {
-            e if (e == (RESIZE_L | RESIZE_T)) || (e == (RESIZE_R | RESIZE_B)) => IDC_SIZENWSE,
-            e if (e == (RESIZE_R | RESIZE_T)) || (e == (RESIZE_L | RESIZE_B)) => IDC_SIZENESW,
-            e if (e & (RESIZE_L | RESIZE_R)) != 0 => IDC_SIZEWE,
-            e if (e & (RESIZE_T | RESIZE_B)) != 0 => IDC_SIZENS,
-            _ => IDC_ARROW,
-        };
-        unsafe {
-            if let Ok(c) = LoadCursorW(None, cur_id) {
-                SetCursor(c);
-            }
+        if edges != self.hover_resize_edges {
+            self.hover_resize_edges = edges;
+            self.on_set_cursor();
         }
 
         // STRICTLY EVENT-DRIVEN: only re-render when hovered target or chart sample actually changes!
-        let new_hover = self.hit_test(x, y);
-        let new_perf_hover = self.hit_test_perf_chart(fx, fy);
+        let new_hover = if edges != 0 { None } else { self.hit_test(x, y) };
+        let new_perf_hover = if edges != 0 {
+            None
+        } else {
+            self.hit_test_perf_chart(fx, fy)
+        };
         if new_hover != self.hovered || new_perf_hover != self.perf_hover {
             self.hovered = new_hover;
             self.perf_hover = new_perf_hover;
@@ -982,6 +1142,9 @@ impl TaskMgrWindow {
     }
 
     fn on_lbutton_down(&mut self, x: i32, y: i32) {
+        if is_alt_pressed() {
+            return;
+        }
         let fx = x as f32;
         let fy = y as f32;
 
@@ -1031,7 +1194,7 @@ impl TaskMgrWindow {
         // Draggable header bar
         let oy = SHADOW_PAD as f32;
         if fy >= oy
-            && fy <= oy + HEADER_H
+            && fy <= oy + self.header_height()
             && self.hit_test(x, y).is_none()
             && !Self::rect_contains(self.hit_rects.search_box, fx, fy)
             && self.ctx_menu.is_none()
@@ -1054,6 +1217,7 @@ impl TaskMgrWindow {
     fn on_lbutton_up(&mut self, x: i32, y: i32) {
         if self.dragging_window || self.resizing_edges != 0 || self.dragging_scrollbar {
             let was_drag = self.dragging_window;
+            let was_resize = self.resizing_edges != 0;
             self.dragging_window = false;
             self.resizing_edges = 0;
             self.dragging_scrollbar = false;
@@ -1061,10 +1225,20 @@ impl TaskMgrWindow {
                 let _ = ReleaseCapture();
             }
             if was_drag {
+                self.monitor_rect = monitor_rect_for_point(
+                    self.pos_x + self.panel_w / 2,
+                    self.pos_y + self.panel_h / 2,
+                );
                 // Re-sample wallpaper refraction once at the new drop position
                 self.chrome_backdrop = None;
                 self.render();
             }
+            if was_resize {
+                self.schedule_save_window_size();
+            }
+            return;
+        }
+        if is_alt_pressed() {
             return;
         }
 
@@ -1087,9 +1261,7 @@ impl TaskMgrWindow {
         };
 
         match hit {
-            TaskMgrHit::WinClose => unsafe {
-                PostQuitMessage(0);
-            },
+            TaskMgrHit::WinClose => self.close_and_flush(),
             TaskMgrHit::WinMin => unsafe {
                 let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
             },
@@ -1316,6 +1488,9 @@ impl TaskMgrWindow {
     }
 
     fn on_rbutton_up(&mut self, x: i32, y: i32) {
+        if is_alt_pressed() {
+            return;
+        }
         self.ctx_menu = None;
         if self.lock_modal.is_some() || self.tab != TaskMgrTab::Processes {
             self.render();
@@ -1328,20 +1503,29 @@ impl TaskMgrWindow {
         };
         if let Some(ri) = row_idx {
             if let Some(row) = self.rows.get(ri).cloned() {
-                let (pid, member_pids, name, exe_path, is_group) = match row {
+                let (pid, member_pids, name, exe_path, is_group, group_key) = match row {
                     ProcessRow::Group {
+                        key,
                         primary_pid,
                         member_pids,
                         name,
                         exe_path,
                         ..
-                    } => (primary_pid, member_pids, name, exe_path, true),
+                    } => (primary_pid, member_pids, name, exe_path, true, Some(key)),
                     ProcessRow::Single { proc_idx, .. } => {
                         let p = &self.snap.processes[proc_idx];
-                        (p.pid, vec![p.pid], p.name.clone(), p.exe_path.clone(), false)
+                        (
+                            p.pid,
+                            vec![p.pid],
+                            p.name.clone(),
+                            p.exe_path.clone(),
+                            false,
+                            None,
+                        )
                     }
                 };
                 self.selected_pid = Some(pid);
+                self.selected_group_key = group_key;
                 let ox = SHADOW_PAD as f32;
                 let oy = SHADOW_PAD as f32;
                 let pw = self.panel_w as f32;
@@ -1603,7 +1787,7 @@ impl TaskMgrWindow {
         if max_s <= 0.0 {
             return;
         }
-        let step = -(delta as f32 / 120.0) * (ROW_H * 3.0);
+        let step = -(delta as f32 / 120.0) * (self.row_height() * 3.0);
         let next = (self.scroll_y + step).clamp(0.0, max_s);
         if (next - self.scroll_y).abs() > 0.1 {
             self.scroll_y = next;
@@ -1646,9 +1830,7 @@ impl TaskMgrWindow {
                 self.rebuild_view();
                 self.render();
             } else {
-                unsafe {
-                    PostQuitMessage(0);
-                }
+                self.close_and_flush();
             }
         } else if vk == VK_DELETE.0 && self.tab == TaskMgrTab::Processes && self.lock_modal.is_none()
         {
@@ -1671,18 +1853,20 @@ impl TaskMgrWindow {
                 (Some(p), false) => p.saturating_sub(1),
                 (None, _) => 0,
             };
-            let next_pid = match &self.rows[next_pos] {
-                ProcessRow::Group { primary_pid, .. } => *primary_pid,
-                ProcessRow::Single { proc_idx, .. } => self.snap.processes[*proc_idx].pid,
+            let (next_pid, next_group_key) = match &self.rows[next_pos] {
+                ProcessRow::Group { key, primary_pid, .. } => (*primary_pid, Some(key.clone())),
+                ProcessRow::Single { proc_idx, .. } => (self.snap.processes[*proc_idx].pid, None),
             };
             self.selected_pid = Some(next_pid);
-            let row_top = next_pos as f32 * ROW_H;
+            self.selected_group_key = next_group_key;
+            let rh = self.row_height();
+            let row_top = next_pos as f32 * rh;
             let vp_h = (self.hit_rects.list_viewport.bottom - self.hit_rects.list_viewport.top)
-                .max(ROW_H);
+                .max(rh);
             if row_top < self.scroll_y {
                 self.scroll_y = row_top;
-            } else if row_top + ROW_H > self.scroll_y + vp_h {
-                self.scroll_y = (row_top + ROW_H - vp_h).min(self.max_scroll_y());
+            } else if row_top + rh > self.scroll_y + vp_h {
+                self.scroll_y = (row_top + rh - vp_h).min(self.max_scroll_y());
             }
             self.render();
         } else if vk == VK_BACK.0 && self.query.is_empty() {
@@ -1696,6 +1880,20 @@ impl TaskMgrWindow {
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_LAZY_ICONS);
             }
+            trim_working_set();
+        }
+    }
+
+    fn close_and_flush(&mut self) {
+        self.stop_lazy_timer();
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_TOAST_CLEAR);
+            let _ = KillTimer(self.hwnd, TIMER_SAVE_BOUNDS);
+        }
+        self.save_window_size_to_config();
+        self.engine = None;
+        unsafe {
+            PostQuitMessage(0);
         }
     }
 }
@@ -1735,6 +1933,33 @@ unsafe extern "system" fn taskmgr_wnd_proc(
             tm.on_drop_files(HDROP(wparam.0 as *mut std::ffi::c_void));
             LRESULT(0)
         }
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                tm.on_get_minmax_info(mmi);
+            }
+            LRESULT(0)
+        }
+        WM_WINDOWPOSCHANGING => {
+            if lparam.0 != 0 {
+                let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                tm.on_window_pos_changing(wp);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_WINDOWPOSCHANGED => {
+            if lparam.0 != 0 {
+                let wp = &*(lparam.0 as *const WINDOWPOS);
+                tm.on_window_pos_changed(wp);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SETCURSOR => {
+            if tm.on_set_cursor() {
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_SIZE => {
             let is_min = wparam.0 as u32 == SIZE_MINIMIZED;
             if let Some(eng) = &tm.engine {
@@ -1742,8 +1967,10 @@ unsafe extern "system" fn taskmgr_wnd_proc(
             }
             if is_min {
                 tm.stop_lazy_timer();
+                tm.surface = None;
+                tm.chrome_backdrop = None;
                 trim_working_set();
-            } else {
+            } else if !tm.in_internal_present {
                 tm.render();
             }
             LRESULT(0)
@@ -1759,6 +1986,9 @@ unsafe extern "system" fn taskmgr_wnd_proc(
                         tm.render();
                     }
                 }
+            } else if wparam.0 == TIMER_SAVE_BOUNDS {
+                let _ = KillTimer(hwnd, TIMER_SAVE_BOUNDS);
+                tm.save_window_size_to_config();
             }
             LRESULT(0)
         }
@@ -1770,6 +2000,7 @@ unsafe extern "system" fn taskmgr_wnd_proc(
         }
         WM_MOUSELEAVE => {
             tm.tracking_mouse = false;
+            tm.hover_resize_edges = 0;
             if tm.hovered.is_some() || tm.perf_hover.is_some() {
                 tm.hovered = None;
                 tm.perf_hover = None;
@@ -1809,10 +2040,13 @@ unsafe extern "system" fn taskmgr_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            PostQuitMessage(0);
+            tm.close_and_flush();
             LRESULT(0)
         }
         WM_DESTROY => {
+            tm.stop_lazy_timer();
+            let _ = KillTimer(hwnd, TIMER_TOAST_CLEAR);
+            let _ = KillTimer(hwnd, TIMER_SAVE_BOUNDS);
             tm.engine = None;
             PostQuitMessage(0);
             LRESULT(0)

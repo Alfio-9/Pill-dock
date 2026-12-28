@@ -315,7 +315,8 @@ impl DockApp {
 
         let tooltip = TooltipWindow::new(hinstance, shared_rt.clone(), dwrite.clone())?;
         let preview = PreviewWindow::new(hinstance, d2d_factory.clone(), &dwrite)?;
-        let media = MediaController::start();
+        let media_needed = Self::media_polling_needed(&config);
+        let media = MediaController::start(media_needed);
 
         let monitor_rect = primary_monitor_rect();
         let pill_height = config.appearance.height.clamp(40, 76);
@@ -452,9 +453,13 @@ impl DockApp {
                     mc.restore_detached_state(
                         app.config.music_card.x,
                         app.config.music_card.y,
+                        app.config.music_card.width,
+                        app.config.music_card.height,
                         app.monitor_rect,
                     );
                 }
+            } else if let Some(mc) = &mut app.music_card {
+                mc.set_saved_size(app.config.music_card.width, app.config.music_card.height);
             }
             app.osd = OsdWindow::new(
                 hinstance,
@@ -711,7 +716,7 @@ impl DockApp {
             v.push(rm.hwnd);
         }
         if let Some(wb) = &self.window_border {
-            v.push(wb.hwnd);
+            v.extend_from_slice(&wb.hwnds);
         }
         if let Some(fd) = &self.focus_dimmer {
             v.push(fd.hwnd);
@@ -790,7 +795,7 @@ impl DockApp {
         self.monitor_rect = primary_monitor_rect();
         let new_items = build_dock_items(&self.config, &self.ignore_hwnds());
 
-        let new_media = if self.config.appearance.show_music_pill {
+        let new_media = if Self::media_polling_needed(&self.config) {
             self.media.snapshot()
         } else {
             None
@@ -1469,6 +1474,14 @@ impl DockApp {
         if let Some(st) = &mut self.settings {
             st.render_now();
         }
+        crate::ui::taskmgr::notify_taskmgr_theme_changed();
+    }
+
+    fn media_polling_needed(cfg: &DockConfig) -> bool {
+        cfg.appearance.show_music_pill
+            || (cfg.top_island.enabled
+                && (cfg.top_island.show_live_lyrics
+                    || cfg.top_island.notch_style == NotchStyle::PixelPerch))
     }
 
     pub(super) fn apply_live_config(&mut self, prev: &DockConfig, save: bool) {
@@ -1510,7 +1523,8 @@ impl DockApp {
             }
         }
 
-        // 2. Audio Visualizer (immediately flush frozen viz state when turned OFF)
+        // 2. Audio Visualizer & Media SMTC worker (stop background polling when disabled)
+        self.media.set_enabled(Self::media_polling_needed(&self.config));
         self.audio_viz
             .set_enabled(self.config.appearance.audio_visualizer_enabled);
         let viz_intensity = self.config.appearance.audio_visualizer_intensity;

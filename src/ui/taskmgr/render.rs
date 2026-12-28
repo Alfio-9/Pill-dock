@@ -33,8 +33,7 @@ fn encode_wide(s: &str) -> Vec<u16> {
 impl TaskMgrWindow {
     fn get_icon_lazy(
         rt: &ID2D1DCRenderTarget,
-        bitmap_cache: &mut HashMap<String, ID2D1Bitmap>,
-        icon_cache: &mut IconCache,
+        bitmap_cache: &mut HashMap<String, Option<ID2D1Bitmap>>,
         path: &str,
         budget: &mut usize,
         pending: &mut bool,
@@ -42,39 +41,42 @@ impl TaskMgrWindow {
         if path.is_empty() {
             return None;
         }
-        if let Some(b) = bitmap_cache.get(path) {
-            return Some(b.clone());
+        if let Some(entry) = bitmap_cache.get(path) {
+            return entry.clone();
         }
-        if !icon_cache.is_cached(path) {
-            if *budget == 0 {
-                *pending = true;
-                return None;
-            }
-            *budget -= 1;
+        if *budget == 0 {
+            *pending = true;
+            return None;
         }
-        let icon = icon_cache.get_or_load(path, path, None)?;
-        let props = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
-        let bmp = unsafe {
-            rt.CreateBitmap(
-                D2D_SIZE_U {
-                    width: icon.width,
-                    height: icon.height,
+        *budget -= 1;
+        // Cap cache size so long-lived sessions never accumulate unbounded bitmaps
+        if bitmap_cache.len() >= 160 {
+            bitmap_cache.clear();
+        }
+        let bmp = extract_small_icon_fast(path).and_then(|icon| {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
-                Some(icon.bgra.as_ptr() as *const _),
-                icon.width * 4,
-                &props,
-            )
-            .ok()?
-        };
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            unsafe {
+                rt.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: icon.width,
+                        height: icon.height,
+                    },
+                    Some(icon.bgra.as_ptr() as *const _),
+                    icon.width * 4,
+                    &props,
+                )
+                .ok()
+            }
+        });
         bitmap_cache.insert(path.to_string(), bmp.clone());
-        Some(bmp)
+        bmp
     }
 
     fn ensure_chrome_backdrop(&mut self, win_w: i32, win_h: i32, pw: f32, ph: f32, radius: f32) {
@@ -169,30 +171,40 @@ impl TaskMgrWindow {
             }
         }
 
-        // 2. Compute deterministic 8px layout rects
-        let tab_x = ox + 172.0;
-        let tab_y = oy + 11.0;
+        // 2. Compute responsive layout rects (works cleanly from 720x460 up to 4K)
+        let scale = self.ui_scale();
+        self.ensure_text_formats(scale);
+        let hdr_h = self.header_height();
+        let row_h = self.row_height();
+        let compact_hdr = pw < 860.0;
+
+        let tab_x = ox + if compact_hdr { 126.0 } else { (172.0 * scale).clamp(150.0, 198.0) };
+        let tab_h = (30.0 * scale).clamp(26.0, 34.0);
+        let tab_y = oy + (hdr_h - tab_h) * 0.5;
+        let w_proc = if compact_hdr { 74.0 } else { (86.0 * scale).clamp(76.0, 102.0) };
+        let w_perf = if compact_hdr { 84.0 } else { (96.0 * scale).clamp(84.0, 114.0) };
+        let w_ports = if compact_hdr { 88.0 } else { (102.0 * scale).clamp(90.0, 122.0) };
         self.hit_rects.tab_proc = D2D_RECT_F {
             left: tab_x,
             top: tab_y,
-            right: tab_x + 86.0,
-            bottom: tab_y + 30.0,
+            right: tab_x + w_proc,
+            bottom: tab_y + tab_h,
         };
         self.hit_rects.tab_perf = D2D_RECT_F {
-            left: tab_x + 90.0,
+            left: self.hit_rects.tab_proc.right + 4.0,
             top: tab_y,
-            right: tab_x + 186.0,
-            bottom: tab_y + 30.0,
+            right: self.hit_rects.tab_proc.right + 4.0 + w_perf,
+            bottom: tab_y + tab_h,
         };
         self.hit_rects.tab_ports = D2D_RECT_F {
-            left: tab_x + 190.0,
+            left: self.hit_rects.tab_perf.right + 4.0,
             top: tab_y,
-            right: tab_x + 292.0,
-            bottom: tab_y + 30.0,
+            right: self.hit_rects.tab_perf.right + 4.0 + w_ports,
+            bottom: tab_y + tab_h,
         };
 
-        let btn_sz = 28.0;
-        let btn_y = oy + (HEADER_H - btn_sz) * 0.5;
+        let btn_sz = (28.0 * scale).clamp(24.0, 32.0);
+        let btn_y = oy + (hdr_h - btn_sz) * 0.5;
         self.hit_rects.win_close = D2D_RECT_F {
             left: ox + pw - 14.0 - btn_sz,
             top: btn_y,
@@ -213,38 +225,40 @@ impl TaskMgrWindow {
         };
 
         // Group/Flat pill + search box
-        let mut right_hdr = self.hit_rects.win_min.left - 12.0;
+        let mut right_hdr = self.hit_rects.win_min.left - 10.0;
         if self.tab == TaskMgrTab::Processes {
-            let grp_w = 88.0;
+            let grp_w = if compact_hdr { 78.0 } else { (88.0 * scale).clamp(80.0, 104.0) };
             self.hit_rects.group_btn = D2D_RECT_F {
                 left: right_hdr - grp_w,
-                top: oy + 11.0,
+                top: tab_y,
                 right: right_hdr,
-                bottom: oy + 41.0,
+                bottom: tab_y + tab_h,
             };
             right_hdr = self.hit_rects.group_btn.left - 8.0;
         } else {
             self.hit_rects.group_btn = D2D_RECT_F::default();
         }
-        let search_l = (right_hdr - 200.0).max(self.hit_rects.tab_ports.right + 12.0);
+        let max_search_w = (210.0 * scale).clamp(140.0, 260.0);
+        let search_l = (right_hdr - max_search_w).max(self.hit_rects.tab_ports.right + 10.0);
         self.hit_rects.search_box = D2D_RECT_F {
             left: search_l,
-            top: oy + 11.0,
+            top: tab_y,
             right: right_hdr,
-            bottom: oy + 41.0,
+            bottom: tab_y + tab_h,
         };
 
-        let content_top = oy + HEADER_H + 8.0;
+        let content_top = oy + hdr_h + 8.0;
         let content_bot = oy + ph - FOOTER_H - 8.0;
         let content_l = ox + 16.0;
         let content_r = ox + pw - 16.0;
 
+        let drawer_w = (pw * 0.27).clamp(224.0, 316.0);
         let show_drawer = self.tab == TaskMgrTab::Processes
             && self.drawer_open
             && self.selected_pid.is_some()
-            && pw >= 760.0;
+            && pw >= 710.0;
         let list_right_outer = if show_drawer {
-            content_r - DRAWER_W - 12.0
+            content_r - drawer_w - 12.0
         } else {
             content_r
         };
@@ -259,13 +273,14 @@ impl TaskMgrWindow {
             self.hit_rects.drawer_rect = D2D_RECT_F::default();
         }
 
-        // Processes columns
+        // Processes columns (proportional so narrow widths with drawer open stay clean)
         let col_top = content_top;
         let col_bot = col_top + COL_HDR_H;
-        let ram_w = 98.0;
-        let cpu_w = 78.0;
-        let pid_w = 72.0;
         let table_r = list_right_outer - 12.0;
+        let table_w = (table_r - content_l).max(260.0);
+        let ram_w = (98.0 * scale).clamp(76.0, 118.0).min(table_w * 0.24);
+        let cpu_w = (76.0 * scale).clamp(60.0, 92.0).min(table_w * 0.19);
+        let pid_w = (70.0 * scale).clamp(56.0, 86.0).min(table_w * 0.17);
         self.hit_rects.col_ram = D2D_RECT_F {
             left: table_r - ram_w,
             top: col_top,
@@ -304,26 +319,27 @@ impl TaskMgrWindow {
         // Footer controls
         let fy = oy + ph - FOOTER_H;
         let mut right_cursor = ox + pw - 16.0;
+        let compact_admin = pw < 840.0;
         if !self.is_elevated {
-            let adm_w = 180.0;
+            let adm_w = if compact_admin { 76.0 } else { (176.0 * scale).clamp(158.0, 200.0) };
             self.hit_rects.admin_btn = D2D_RECT_F {
                 left: right_cursor - adm_w,
-                top: fy + 8.0,
+                top: fy + 7.0,
                 right: right_cursor,
-                bottom: fy + FOOTER_H - 8.0,
+                bottom: fy + FOOTER_H - 7.0,
             };
-            right_cursor = self.hit_rects.admin_btn.left - 10.0;
+            right_cursor = self.hit_rects.admin_btn.left - 8.0;
         } else {
             self.hit_rects.admin_btn = D2D_RECT_F::default();
         }
-        let rate_w = 46.0;
+        let rate_w = if pw < 800.0 { 40.0 } else { 46.0 };
         for i in (0..4).rev() {
             let r = RefreshRate::ALL[i];
             let rect = D2D_RECT_F {
                 left: right_cursor - rate_w,
-                top: fy + 9.0,
+                top: fy + 8.0,
                 right: right_cursor,
-                bottom: fy + FOOTER_H - 9.0,
+                bottom: fy + FOOTER_H - 8.0,
             };
             self.hit_rects.rate_btns[i] = (r, rect);
             right_cursor = rect.left - 4.0;
@@ -333,6 +349,7 @@ impl TaskMgrWindow {
         if self.scroll_y > max_s {
             self.scroll_y = max_s;
         }
+        let _ = row_h;
         let mut icon_budget: usize = 8;
         let mut pending_icons = false;
         self.hit_rects.port_kill_btns.clear();
@@ -344,7 +361,13 @@ impl TaskMgrWindow {
             rt.BeginDraw();
 
             // 3. Header bar
-            let title_str = if self.is_elevated {
+            let title_str = if compact_hdr {
+                if self.is_elevated {
+                    "Task Mgr · Adm"
+                } else {
+                    "Task Manager"
+                }
+            } else if self.is_elevated {
                 "Gestione attività · Admin"
             } else {
                 "Gestione attività"
@@ -357,7 +380,7 @@ impl TaskMgrWindow {
                     left: ox + 16.0,
                     top: oy,
                     right: tab_x - 6.0,
-                    bottom: oy + HEADER_H,
+                    bottom: oy + hdr_h,
                 },
                 &self.brushes.text,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -501,8 +524,8 @@ impl TaskMgrWindow {
             );
 
             rt.DrawLine(
-                D2D_POINT_2F { x: ox + 12.0, y: oy + HEADER_H },
-                D2D_POINT_2F { x: ox + pw - 12.0, y: oy + HEADER_H },
+                D2D_POINT_2F { x: ox + 12.0, y: oy + hdr_h },
+                D2D_POINT_2F { x: ox + pw - 12.0, y: oy + hdr_h },
                 &self.brushes.div,
                 1.0,
                 None,
@@ -604,7 +627,11 @@ impl TaskMgrWindow {
                     1.0,
                     None,
                 );
-                let aw = encode_wide("Riavvia come Amministratore");
+                let aw = encode_wide(if compact_admin {
+                    "Admin"
+                } else {
+                    "Riavvia come Amministratore"
+                });
                 rt.DrawText(
                     &aw,
                     &self.small_fmt,
@@ -629,7 +656,9 @@ impl TaskMgrWindow {
         }
 
         if let Some(surf) = &self.surface {
+            self.in_internal_present = true;
             surf.present(self.hwnd, self.pos_x, self.pos_y);
+            self.in_internal_present = false;
         }
 
         if pending_icons {
@@ -648,7 +677,7 @@ impl TaskMgrWindow {
         let used_gb = self.snap.ram_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         let total_gb = self.snap.ram_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         format!(
-            "Processi: {}  ·  CPU: {:.0}%  ·  RAM: {:.1} / {:.1} GB  ·  Trascina un file per verificare i blocchi",
+            "Processi: {}  ·  CPU: {:.0}%  ·  RAM: {:.1} / {:.1} GB",
             self.snap.process_count, self.snap.cpu_pct, used_gb, total_gb
         )
     }
@@ -708,18 +737,19 @@ impl TaskMgrWindow {
         );
 
         rt.PushAxisAlignedClip(&vp, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        let first_vis = (self.scroll_y / ROW_H).floor().max(0.0) as usize;
-        let vis_count = (((vp.bottom - vp.top) / ROW_H).ceil() as usize + 2)
+        let rh = self.row_height();
+        let first_vis = (self.scroll_y / rh).floor().max(0.0) as usize;
+        let vis_count = (((vp.bottom - vp.top) / rh).ceil() as usize + 2)
             .min(self.rows.len().saturating_sub(first_vis));
 
         for offset in 0..vis_count {
             let row_idx = first_vis + offset;
-            let ry = vp.top + (row_idx as f32) * ROW_H - self.scroll_y;
+            let ry = vp.top + (row_idx as f32) * rh - self.scroll_y;
             let rr = D2D_RECT_F {
                 left: vp.left,
                 top: ry + 1.0,
                 right: vp.right,
-                bottom: ry + ROW_H - 1.0,
+                bottom: ry + rh - 1.0,
             };
 
             let (
@@ -831,7 +861,7 @@ impl TaskMgrWindow {
             let indent = if is_child { 22.0 } else { 0.0 };
             let icon_left = if is_group {
                 let cx = rr.left + 12.0;
-                let cy = ry + ROW_H * 0.5;
+                let cy = ry + rh * 0.5;
                 if expanded {
                     rt.DrawLine(
                         D2D_POINT_2F { x: cx - 3.5, y: cy - 1.5 },
@@ -869,16 +899,16 @@ impl TaskMgrWindow {
             };
 
             // Icon (exe bitmap or crisp vector chip icon for system/inaccessible processes!)
+            let ic_sz = (18.0 * self.ui_scale()).round().clamp(16.0, 22.0);
             let ic_r = D2D_RECT_F {
                 left: icon_left,
-                top: ry + (ROW_H - 18.0) * 0.5,
-                right: icon_left + 18.0,
-                bottom: ry + (ROW_H + 18.0) * 0.5,
+                top: ry + (rh - ic_sz) * 0.5,
+                right: icon_left + ic_sz,
+                bottom: ry + (rh + ic_sz) * 0.5,
             };
             if let Some(bmp) = Self::get_icon_lazy(
                 rt,
                 &mut self.bitmap_cache,
-                &mut self.icon_cache,
                 &exe_path,
                 icon_budget,
                 pending_icons,
@@ -1093,7 +1123,13 @@ impl TaskMgrWindow {
             ("Priorità", ctx.priority.clone()),
             ("Stato", ctx.status.clone()),
         ];
-        let mut y = dr.top + 40.0;
+        let dr_h = (dr.bottom - dr.top).max(320.0);
+        let compact_dr = dr_h < 405.0;
+        let meta_step = if compact_dr { 17.0 } else { 20.0 };
+        let btn_h = if compact_dr { 26.0 } else { 31.0 };
+        let btn_gap = if compact_dr { 5.0 } else { 7.0 };
+
+        let mut y = dr.top + if compact_dr { 34.0 } else { 40.0 };
         for (k, v) in meta {
             let kw = encode_wide(k);
             let vw = encode_wide(&v);
@@ -1101,10 +1137,10 @@ impl TaskMgrWindow {
                 &kw,
                 &self.muted_fmt,
                 &D2D_RECT_F {
-                    left: dr.left + 14.0,
+                    left: dr.left + 12.0,
                     top: y,
-                    right: dr.left + 104.0,
-                    bottom: y + 18.0,
+                    right: dr.left + 96.0,
+                    bottom: y + meta_step,
                 },
                 &self.brushes.dim,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -1114,35 +1150,35 @@ impl TaskMgrWindow {
                 &vw,
                 &self.col_right_fmt,
                 &D2D_RECT_F {
-                    left: dr.left + 106.0,
+                    left: dr.left + 98.0,
                     top: y,
-                    right: dr.right - 14.0,
-                    bottom: y + 18.0,
+                    right: dr.right - 12.0,
+                    bottom: y + meta_step,
                 },
                 &self.brushes.text,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
-            y += 20.0;
+            y += meta_step;
         }
 
         // Path line
-        y += 4.0;
+        y += 3.0;
         let pw_lbl = encode_wide(&path_disp);
         rt.DrawText(
             &pw_lbl,
             &self.muted_fmt,
             &D2D_RECT_F {
-                left: dr.left + 14.0,
+                left: dr.left + 12.0,
                 top: y,
-                right: dr.right - 14.0,
-                bottom: y + 18.0,
+                right: dr.right - 12.0,
+                bottom: y + 17.0,
             },
             &self.brushes.dim,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             DWRITE_MEASURING_MODE_NATURAL,
         );
-        y += 24.0;
+        y += if compact_dr { 20.0 } else { 24.0 };
 
         rt.DrawLine(
             D2D_POINT_2F { x: dr.left + 12.0, y },
@@ -1151,21 +1187,21 @@ impl TaskMgrWindow {
             1.0,
             None,
         );
-        y += 10.0;
+        y += if compact_dr { 7.0 } else { 10.0 };
 
         // EcoQoS & Suspend buttons (2-col)
-        let half_w = (dr.right - dr.left - 34.0) * 0.5;
+        let half_w = (dr.right - dr.left - 30.0) * 0.5;
         let eco_r = D2D_RECT_F {
-            left: dr.left + 14.0,
+            left: dr.left + 12.0,
             top: y,
-            right: dr.left + 14.0 + half_w,
-            bottom: y + 32.0,
+            right: dr.left + 12.0 + half_w,
+            bottom: y + btn_h,
         };
         let susp_r = D2D_RECT_F {
             left: eco_r.right + 6.0,
             top: y,
-            right: dr.right - 14.0,
-            bottom: y + 32.0,
+            right: dr.right - 12.0,
+            bottom: y + btn_h,
         };
         self.hit_rects.drawer_eco = eco_r;
         self.hit_rects.drawer_suspend = susp_r;
@@ -1200,10 +1236,11 @@ impl TaskMgrWindow {
             if is_susp { &self.brushes.warn } else { &self.brushes.text },
             &self.brushes.div,
         );
-        y += 40.0;
+        y += btn_h + btn_gap;
 
         // Priority selector (Bassa | Normale | Alta)
-        let pw3 = (dr.right - dr.left - 36.0) / 3.0;
+        let pw3 = (dr.right - dr.left - 32.0) / 3.0;
+        let prio_h = (btn_h - 3.0).max(23.0);
         let prios = [
             (ProcessPriority::BelowNormal, "Bassa"),
             (ProcessPriority::Normal, "Normale"),
@@ -1211,10 +1248,10 @@ impl TaskMgrWindow {
         ];
         for (i, (prio, lbl)) in prios.into_iter().enumerate() {
             let pr = D2D_RECT_F {
-                left: dr.left + 14.0 + i as f32 * (pw3 + 4.0),
+                left: dr.left + 12.0 + i as f32 * (pw3 + 4.0),
                 top: y,
-                right: dr.left + 14.0 + i as f32 * (pw3 + 4.0) + pw3,
-                bottom: y + 28.0,
+                right: dr.left + 12.0 + i as f32 * (pw3 + 4.0) + pw3,
+                bottom: y + prio_h,
             };
             self.hit_rects.drawer_prio[i] = (prio, pr);
             draw_action_pill(
@@ -1231,14 +1268,14 @@ impl TaskMgrWindow {
                 &self.brushes.div,
             );
         }
-        y += 36.0;
+        y += prio_h + btn_gap;
 
         // Open folder button
         let folder_r = D2D_RECT_F {
-            left: dr.left + 14.0,
+            left: dr.left + 12.0,
             top: y,
-            right: dr.right - 14.0,
-            bottom: y + 30.0,
+            right: dr.right - 12.0,
+            bottom: y + prio_h + 1.0,
         };
         self.hit_rects.drawer_folder = folder_r;
         draw_action_pill(
@@ -1254,20 +1291,20 @@ impl TaskMgrWindow {
             if ctx.exe_path.is_empty() { &self.brushes.dim } else { &self.brushes.text },
             &self.brushes.div,
         );
-        y += 38.0;
+        y += prio_h + 1.0 + btn_gap;
 
         // Terminate / Terminate tree buttons
         let end_r = D2D_RECT_F {
-            left: dr.left + 14.0,
+            left: dr.left + 12.0,
             top: y,
-            right: dr.left + 14.0 + half_w,
-            bottom: y + 32.0,
+            right: dr.left + 12.0 + half_w,
+            bottom: y + btn_h,
         };
         let tree_r = D2D_RECT_F {
             left: end_r.right + 6.0,
             top: y,
-            right: dr.right - 14.0,
-            bottom: y + 32.0,
+            right: dr.right - 12.0,
+            bottom: y + btn_h,
         };
         self.hit_rects.drawer_end = end_r;
         self.hit_rects.drawer_tree = tree_r;
@@ -1297,14 +1334,14 @@ impl TaskMgrWindow {
             &self.brushes.danger,
             &self.brushes.div,
         );
-        y += 40.0;
+        y += btn_h + btn_gap;
 
         // Full-width "Chiedi info ad Agy" button (Liquid Glass accent CTA)
         let agy_r = D2D_RECT_F {
-            left: dr.left + 14.0,
+            left: dr.left + 12.0,
             top: y,
-            right: dr.right - 14.0,
-            bottom: y + 32.0,
+            right: dr.right - 12.0,
+            bottom: (y + btn_h).min(dr.bottom - 8.0),
         };
         self.hit_rects.drawer_ask_agy = agy_r;
         let agy_hov = self.hovered == Some(TaskMgrHit::DrawerAskAgy);
@@ -1441,12 +1478,14 @@ impl TaskMgrWindow {
             ),
         ];
 
+        let scale = self.ui_scale();
+        let plot_top_off = (86.0 * scale).clamp(68.0, 96.0);
         for (idx, rect, title, big_val, sub, hist, fixed_max, rgb, unit) in specs {
             let plot = D2D_RECT_F {
                 left: rect.left + 14.0,
-                top: rect.top + 88.0,
+                top: rect.top + plot_top_off,
                 right: rect.right - 14.0,
-                bottom: rect.bottom - 14.0,
+                bottom: rect.bottom - 12.0,
             };
             self.hit_rects.perf_plots[idx] = plot;
             let hovered_slot = self
@@ -1684,12 +1723,12 @@ impl TaskMgrWindow {
         let w = vp.right - vp.left;
 
         let x_proto = vp.left;
-        let x_lport = x_proto + 58.0;
-        let x_remote = x_lport + 128.0;
-        let x_state = x_remote + (w * 0.24).clamp(110.0, 190.0);
-        let x_pid = x_state + 104.0;
-        let x_proc = x_pid + 66.0;
-        let x_act = vp.right - 72.0;
+        let x_lport = x_proto + (w * 0.08).clamp(48.0, 66.0);
+        let x_remote = x_lport + (w * 0.19).clamp(108.0, 152.0);
+        let x_state = x_remote + (w * 0.22).clamp(102.0, 196.0);
+        let x_pid = x_state + (w * 0.14).clamp(84.0, 114.0);
+        let x_proc = x_pid + (w * 0.09).clamp(54.0, 76.0);
+        let x_act = vp.right - 70.0;
 
         for (lbl, l, r) in [
             ("Proto", x_proto, x_lport),
@@ -1719,19 +1758,20 @@ impl TaskMgrWindow {
         );
 
         rt.PushAxisAlignedClip(&vp, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        let first_vis = (self.scroll_y / ROW_H).floor().max(0.0) as usize;
-        let vis_count = (((vp.bottom - vp.top) / ROW_H).ceil() as usize + 2)
+        let rh = self.row_height();
+        let first_vis = (self.scroll_y / rh).floor().max(0.0) as usize;
+        let vis_count = (((vp.bottom - vp.top) / rh).ceil() as usize + 2)
             .min(self.port_indices.len().saturating_sub(first_vis));
 
         for offset in 0..vis_count {
             let row_idx = first_vis + offset;
             let p = &self.snap.ports[self.port_indices[row_idx]];
-            let ry = vp.top + (row_idx as f32) * ROW_H - self.scroll_y;
+            let ry = vp.top + (row_idx as f32) * rh - self.scroll_y;
             let rr = D2D_RECT_F {
                 left: vp.left,
                 top: ry + 1.0,
                 right: vp.right,
-                bottom: ry + ROW_H - 1.0,
+                bottom: ry + rh - 1.0,
             };
             if offset % 2 == 1 {
                 rt.FillRoundedRectangle(
@@ -1812,7 +1852,7 @@ impl TaskMgrWindow {
             };
             let track_h = (track.bottom - track.top).max(20.0);
             let vp_h = (vp.bottom - vp.top).max(20.0);
-            let total_h = total_items as f32 * ROW_H + 8.0;
+            let total_h = total_items as f32 * self.row_height() + 8.0;
             let thumb_h = ((vp_h / total_h) * track_h).clamp(24.0, track_h);
             let ratio = (self.scroll_y / max_s).clamp(0.0, 1.0);
             let thumb_y = track.top + ratio * (track_h - thumb_h);

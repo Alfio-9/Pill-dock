@@ -123,32 +123,16 @@ impl SettingsWindow {
     pub(super) fn hit_resize_edges(&self, fx: f32, fy: f32) -> u8 {
         let ox = SHADOW_PAD as f32;
         let oy = SHADOW_PAD as f32;
-        let r = ox + self.panel_w as f32;
-        let b = oy + self.panel_h as f32;
-        let pad = RESIZE_GRAB;
-
-        // Outside outer panel tolerance
-        if fx < ox - pad || fx > r + pad || fy < oy - pad || fy > b + pad {
-            return 0;
-        }
-
-        // Generous bottom-right corner grip
-        if fx >= r - 16.0 && fy >= b - 16.0 {
-            return RESIZE_R | RESIZE_B;
-        }
-
-        let mut edges = 0u8;
-        if fx <= ox + pad {
-            edges |= RESIZE_L;
-        } else if fx >= r - pad {
-            edges |= RESIZE_R;
-        }
-        if fy <= oy + pad {
-            edges |= RESIZE_T;
-        } else if fy >= b - pad {
-            edges |= RESIZE_B;
-        }
-        edges
+        hit_test_resize_edges(
+            fx,
+            fy,
+            ox,
+            oy,
+            ox + self.panel_w as f32,
+            oy + self.panel_h as f32,
+            RESIZE_GRAB,
+            16.0,
+        )
     }
 
     pub(super) fn sidebar_tab_rect(idx: usize) -> D2D_RECT_F {

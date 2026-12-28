@@ -213,6 +213,7 @@ impl DockApp {
         self.tracking_mouse = false;
         self.mouse_x_in_pill = None;
         self.cursor_glow_x = None;
+        self.hovered_start = false;
         if self.hovered_media_btn.is_some() {
             self.hovered_media_btn = None;
             self.render();

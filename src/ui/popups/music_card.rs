@@ -1,6 +1,9 @@
 use crate::core::config::{accent_rgb_key, AccentColor, BackgroundStyle, SurfaceMode, SurfaceStyleCfg};
 use crate::core::layered::{trim_working_set, LayeredSurface};
-use crate::core::win_utils::primary_monitor_rect;
+use crate::core::win_utils::{
+    apply_resize_cursor, apply_resize_drag, hit_test_resize_edges, is_alt_pressed,
+    primary_monitor_rect,
+};
 use crate::system::audio_viz::{AudioVizSnapshot, VIZ_BANDS};
 use crate::system::lyrics::LyricsSnapshot;
 use crate::system::media::{MediaCommand, MediaState};
@@ -36,11 +39,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowLongPtrW, KillTimer, LoadCursorW,
-    PostMessageW, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_HAND, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    PostMessageW, RegisterClassW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    CREATESTRUCTW, CS_DBLCLKS, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MINMAXINFO,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WINDOWPOS, WM_APP,
+    WM_GETMINMAXINFO, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::Foundation::Numerics::Matrix3x2;
 
@@ -54,11 +58,144 @@ pub const MUSIC_CMD_VOL_UP: usize = 6;
 pub const MUSIC_CMD_VOL_DOWN: usize = 7;
 
 const TIMER_FLUID: usize = 1;
+const TIMER_SAVE_BOUNDS: usize = 2;
 
-const CARD_W: i32 = 220;
-const CARD_H: i32 = 300;
+const DEFAULT_CARD_W: i32 = 220;
+const DEFAULT_CARD_H: i32 = 300;
+const MIN_CARD_W: i32 = 170;
+const MAX_CARD_W: i32 = 420;
+const MIN_CARD_H: i32 = 230;
+const MAX_CARD_H: i32 = 560;
+const RESIZE_GRAB: f32 = 8.0;
+const GRIP_SIZE: f32 = 16.0;
 /// Generous transparent canvas margin so ferrofluid spikes, tendrils & droplets deform freely
 const FLUID_PAD: i32 = 38;
+
+/// Proportional layout snapshot computed deterministically from `(card_w, card_h)`.
+#[derive(Clone, Copy)]
+struct CardMetrics {
+    scale: f32,
+    radius: f32,
+    art_radius: f32,
+    art_rect: D2D_RECT_F,
+    title_rect: D2D_RECT_F,
+    artist_rect: D2D_RECT_F,
+    prev_rect: D2D_RECT_F,
+    play_rect: D2D_RECT_F,
+    next_rect: D2D_RECT_F,
+    redock_rect: D2D_RECT_F,
+    lyrics_rect: D2D_RECT_F,
+    grip_rect: D2D_RECT_F,
+}
+
+impl CardMetrics {
+    fn compute(card_w: i32, card_h: i32) -> Self {
+        let ox = FLUID_PAD as f32;
+        let oy = FLUID_PAD as f32;
+        let cw = card_w as f32;
+        let ch = card_h as f32;
+        let scale = ((cw / DEFAULT_CARD_W as f32).min(ch / DEFAULT_CARD_H as f32)).clamp(0.75, 1.95);
+        let pad = (16.0 * scale).clamp(11.0, 28.0);
+        let radius = (22.0 * scale).clamp(16.0, 34.0);
+        let art_radius = (14.0 * scale).clamp(10.0, 22.0);
+
+        let play_sz = (36.0 * scale).clamp(28.0, 56.0);
+        let side_sz = (28.0 * scale).clamp(22.0, 44.0);
+        let btn_gap = (16.0 * scale).clamp(10.0, 28.0);
+        let bottom_pad = (14.0 * scale).clamp(10.0, 24.0);
+        let cx = ox + cw * 0.5;
+        let row_cy = oy + ch - bottom_pad - play_sz * 0.5;
+
+        let play_rect = D2D_RECT_F {
+            left: cx - play_sz * 0.5,
+            top: row_cy - play_sz * 0.5,
+            right: cx + play_sz * 0.5,
+            bottom: row_cy + play_sz * 0.5,
+        };
+        let prev_rect = D2D_RECT_F {
+            left: play_rect.left - btn_gap - side_sz,
+            top: row_cy - side_sz * 0.5,
+            right: play_rect.left - btn_gap,
+            bottom: row_cy + side_sz * 0.5,
+        };
+        let next_rect = D2D_RECT_F {
+            left: play_rect.right + btn_gap,
+            top: row_cy - side_sz * 0.5,
+            right: play_rect.right + btn_gap + side_sz,
+            bottom: row_cy + side_sz * 0.5,
+        };
+
+        let artist_h = (17.0 * scale).clamp(13.0, 28.0);
+        let title_h = (21.0 * scale).clamp(16.0, 34.0);
+        let artist_bot = play_rect.top - (8.0 * scale).clamp(5.0, 14.0);
+        let artist_top = artist_bot - artist_h;
+        let title_bot = artist_top - (1.0 * scale).clamp(0.0, 3.0);
+        let title_top = title_bot - title_h;
+
+        let title_rect = D2D_RECT_F {
+            left: ox + pad,
+            top: title_top,
+            right: ox + cw - pad,
+            bottom: title_bot,
+        };
+        let artist_rect = D2D_RECT_F {
+            left: ox + pad,
+            top: artist_top,
+            right: ox + cw - pad,
+            bottom: artist_bot,
+        };
+
+        let art_gap = (8.0 * scale).clamp(5.0, 14.0);
+        let art_avail_h = (title_top - (oy + pad) - art_gap).max(56.0);
+        let art_avail_w = (cw - pad * 2.0).max(56.0);
+        let art_sz = art_avail_w.min(art_avail_h);
+        let art_left = ox + (cw - art_sz) * 0.5;
+        let art_top = oy + pad + ((art_avail_h - art_sz) * 0.5).max(0.0);
+        let art_rect = D2D_RECT_F {
+            left: art_left,
+            top: art_top,
+            right: art_left + art_sz,
+            bottom: art_top + art_sz,
+        };
+
+        let corner_btn = (24.0 * scale).clamp(20.0, 36.0);
+        let inset = (6.0 * scale).clamp(4.0, 10.0);
+        let redock_rect = D2D_RECT_F {
+            left: art_rect.right - corner_btn - inset,
+            top: art_rect.top + inset,
+            right: art_rect.right - inset,
+            bottom: art_rect.top + inset + corner_btn,
+        };
+        let lyrics_rect = D2D_RECT_F {
+            left: art_rect.left + inset,
+            top: art_rect.top + inset,
+            right: art_rect.left + inset + corner_btn,
+            bottom: art_rect.top + inset + corner_btn,
+        };
+
+        let grip_rect = D2D_RECT_F {
+            left: ox + cw - GRIP_SIZE - 4.0,
+            top: oy + ch - GRIP_SIZE - 4.0,
+            right: ox + cw - 4.0,
+            bottom: oy + ch - 4.0,
+        };
+
+        Self {
+            scale,
+            radius,
+            art_radius,
+            art_rect,
+            title_rect,
+            artist_rect,
+            prev_rect,
+            play_rect,
+            next_rect,
+            redock_rect,
+            lyrics_rect,
+            grip_rect,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CardButton {
@@ -73,11 +210,13 @@ pub struct MusicCardWindow {
     pub hwnd: HWND,
     owner_hwnd: HWND,
     d2d_factory: ID2D1Factory,
+    dwrite: IDWriteFactory,
     rt: ID2D1DCRenderTarget,
     title_format: IDWriteTextFormat,
     artist_format: IDWriteTextFormat,
     lyric_active_fmt: IDWriteTextFormat,
     lyric_dim_fmt: IDWriteTextFormat,
+    last_font_scale: f32,
     surface: Option<LayeredSurface>,
     art_bitmap: Option<(String, ID2D1Bitmap)>,
     media_state: Option<MediaState>,
@@ -86,6 +225,8 @@ pub struct MusicCardWindow {
     visible: bool,
     pub pos_x: i32,
     pub pos_y: i32,
+    pub card_w: i32,
+    pub card_h: i32,
 
     hovered_btn: Option<CardButton>,
     card_hovered: bool,
@@ -99,10 +240,15 @@ pub struct MusicCardWindow {
     surface_cfg: SurfaceStyleCfg,
     monitor_rect: RECT,
 
-    // Drag state
+    // Drag, edge-resize & external AHK sync state
     dragging: bool,
     drag_offset_x: i32,
     drag_offset_y: i32,
+    resizing_edges: u8,
+    hover_resize_edges: u8,
+    resize_start_mouse: POINT,
+    resize_start_bounds: (i32, i32, i32, i32),
+    in_internal_present: bool,
     dock_snap_y: i32,
 
     // Ferrofluid spring-damper physics state
@@ -143,76 +289,20 @@ impl MusicCardWindow {
         rt: ID2D1DCRenderTarget,
         dwrite: &IDWriteFactory,
     ) -> windows::core::Result<Box<Self>> {
-        let title_format = unsafe {
-            let f = dwrite.CreateTextFormat(
-                w!("Segoe UI Variable Text"),
-                None,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                14.5,
-                w!("it-IT"),
-            )?;
-            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            f
-        };
-        let artist_format = unsafe {
-            let f = dwrite.CreateTextFormat(
-                w!("Segoe UI Variable Text"),
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                12.0,
-                w!("it-IT"),
-            )?;
-            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            f
-        };
-        let lyric_active_fmt = unsafe {
-            let f = dwrite.CreateTextFormat(
-                w!("Segoe UI Variable Text"),
-                None,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                13.0,
-                w!("it-IT"),
-            )?;
-            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            f
-        };
-        let lyric_dim_fmt = unsafe {
-            let f = dwrite.CreateTextFormat(
-                w!("Segoe UI Variable Text"),
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                11.0,
-                w!("it-IT"),
-            )?;
-            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            f
-        };
+        let (title_format, artist_format, lyric_active_fmt, lyric_dim_fmt) =
+            Self::create_text_formats(dwrite, 1.0)?;
 
         let mut card = Box::new(Self {
             hwnd: HWND(std::ptr::null_mut()),
             owner_hwnd,
             d2d_factory,
+            dwrite: dwrite.clone(),
             rt,
             title_format,
             artist_format,
             lyric_active_fmt,
             lyric_dim_fmt,
+            last_font_scale: 1.0,
             surface: None,
             art_bitmap: None,
             media_state: None,
@@ -220,6 +310,8 @@ impl MusicCardWindow {
             visible: false,
             pos_x: 100,
             pos_y: 100,
+            card_w: DEFAULT_CARD_W,
+            card_h: DEFAULT_CARD_H,
             hovered_btn: None,
             card_hovered: false,
             cursor_local: None,
@@ -234,6 +326,11 @@ impl MusicCardWindow {
             dragging: false,
             drag_offset_x: 0,
             drag_offset_y: 0,
+            resizing_edges: 0,
+            hover_resize_edges: 0,
+            resize_start_mouse: POINT::default(),
+            resize_start_bounds: (100, 100, DEFAULT_CARD_W, DEFAULT_CARD_H),
+            in_internal_present: false,
             dock_snap_y: 900,
             last_pos_x: 100.0,
             last_pos_y: 100.0,
@@ -265,9 +362,10 @@ impl MusicCardWindow {
         unsafe {
             let class_name = w!("PillDockMusicCardClass");
             let wc = WNDCLASSW {
+                style: CS_DBLCLKS,
                 lpfnWndProc: Some(music_card_wnd_proc),
                 hInstance: hinstance,
-                hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: class_name,
                 ..Default::default()
             };
@@ -281,8 +379,8 @@ impl MusicCardWindow {
                 WS_POPUP,
                 0,
                 0,
-                CARD_W + FLUID_PAD * 2,
-                CARD_H + FLUID_PAD * 2,
+                DEFAULT_CARD_W + FLUID_PAD * 2,
+                DEFAULT_CARD_H + FLUID_PAD * 2,
                 None,
                 None,
                 hinstance,
@@ -292,6 +390,83 @@ impl MusicCardWindow {
         }
 
         Ok(card)
+    }
+
+    fn create_text_formats(
+        dwrite: &IDWriteFactory,
+        scale: f32,
+    ) -> windows::core::Result<(
+        IDWriteTextFormat,
+        IDWriteTextFormat,
+        IDWriteTextFormat,
+        IDWriteTextFormat,
+    )> {
+        let make = |size: f32, weight, wrap| unsafe {
+            let f = dwrite.CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("it-IT"),
+            )?;
+            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = f.SetWordWrapping(wrap);
+            Ok::<_, windows::core::Error>(f)
+        };
+        Ok((
+            make(
+                (14.5 * scale).clamp(11.5, 24.0),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_WORD_WRAPPING_NO_WRAP,
+            )?,
+            make(
+                (12.0 * scale).clamp(9.5, 19.0),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_WORD_WRAPPING_NO_WRAP,
+            )?,
+            make(
+                (13.0 * scale).clamp(10.0, 21.0),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_WORD_WRAPPING_WRAP,
+            )?,
+            make(
+                (11.0 * scale).clamp(8.5, 17.5),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_WORD_WRAPPING_WRAP,
+            )?,
+        ))
+    }
+
+    fn ensure_text_formats(&mut self, scale: f32) {
+        if (scale - self.last_font_scale).abs() < 0.03 {
+            return;
+        }
+        if let Ok((t, a, la, ld)) = Self::create_text_formats(&self.dwrite, scale) {
+            self.title_format = t;
+            self.artist_format = a;
+            self.lyric_active_fmt = la;
+            self.lyric_dim_fmt = ld;
+            self.last_font_scale = scale;
+        }
+    }
+
+    pub fn set_saved_size(&mut self, width: Option<i32>, height: Option<i32>) {
+        let nw = width.unwrap_or(DEFAULT_CARD_W).clamp(MIN_CARD_W, MAX_CARD_W);
+        let nh = height.unwrap_or(DEFAULT_CARD_H).clamp(MIN_CARD_H, MAX_CARD_H);
+        if nw != self.card_w || nh != self.card_h {
+            self.card_w = nw;
+            self.card_h = nh;
+            self.surface = None;
+        }
+    }
+
+    fn schedule_debounced_save(&self) {
+        unsafe {
+            SetTimer(self.hwnd, TIMER_SAVE_BOUNDS, 300, None);
+        }
     }
 
     pub fn set_theme(
@@ -321,9 +496,17 @@ impl MusicCardWindow {
         }
     }
 
-    pub fn restore_detached_state(&mut self, x: Option<i32>, y: Option<i32>, monitor_rect: RECT) {
-        let win_w = CARD_W + FLUID_PAD * 2;
-        let win_h = CARD_H + FLUID_PAD * 2;
+    pub fn restore_detached_state(
+        &mut self,
+        x: Option<i32>,
+        y: Option<i32>,
+        width: Option<i32>,
+        height: Option<i32>,
+        monitor_rect: RECT,
+    ) {
+        self.set_saved_size(width, height);
+        let win_w = self.card_w + FLUID_PAD * 2;
+        let win_h = self.card_h + FLUID_PAD * 2;
         self.detached = true;
         self.monitor_rect = monitor_rect;
         self.dock_snap_y = monitor_rect.bottom - 95;
@@ -351,8 +534,8 @@ impl MusicCardWindow {
         self.monitor_rect = monitor_rect;
         self.dock_snap_y = monitor_rect.bottom - 95;
 
-        let win_w = CARD_W + FLUID_PAD * 2;
-        let win_h = CARD_H + FLUID_PAD * 2;
+        let win_w = self.card_w + FLUID_PAD * 2;
+        let win_h = self.card_h + FLUID_PAD * 2;
         self.pos_x = (center_x - win_w / 2).clamp(monitor_rect.left, monitor_rect.right - win_w);
         self.pos_y = (center_y - win_h / 2).clamp(monitor_rect.top, monitor_rect.bottom - win_h);
         self.last_pos_x = self.pos_x as f32;
@@ -423,6 +606,9 @@ impl MusicCardWindow {
         self.dragging = false;
         self.snapping_back = false;
         self.stop_anim_timer();
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_SAVE_BOUNDS);
+        }
         if self.visible {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -569,7 +755,7 @@ impl MusicCardWindow {
         self.wobble_y += self.wobble_vy;
 
         // Magnetic dock pull when dragging near bottom edge
-        let card_bottom = self.pos_y + FLUID_PAD + CARD_H;
+        let card_bottom = self.pos_y + FLUID_PAD + self.card_h;
         let near_dock = if self.snapping_back {
             1.0
         } else if self.dragging && card_bottom > self.dock_snap_y - 75 {
@@ -628,79 +814,91 @@ impl MusicCardWindow {
         }
     }
 
-    fn button_rects() -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
+    fn hit_resize_edges(&self, fx: f32, fy: f32) -> u8 {
         let ox = FLUID_PAD as f32;
         let oy = FLUID_PAD as f32;
-        let cx = ox + CARD_W as f32 * 0.5;
-
-        let play_sz = 36.0;
-        let side_sz = 28.0;
-        let gap = 16.0;
-        let row_cy = oy + 268.0;
-
-        let play = D2D_RECT_F {
-            left: cx - play_sz * 0.5,
-            top: row_cy - play_sz * 0.5,
-            right: cx + play_sz * 0.5,
-            bottom: row_cy + play_sz * 0.5,
-        };
-        let prev = D2D_RECT_F {
-            left: play.left - gap - side_sz,
-            top: row_cy - side_sz * 0.5,
-            right: play.left - gap,
-            bottom: row_cy + side_sz * 0.5,
-        };
-        let next = D2D_RECT_F {
-            left: play.right + gap,
-            top: row_cy - side_sz * 0.5,
-            right: play.right + gap + side_sz,
-            bottom: row_cy + side_sz * 0.5,
-        };
-        let redock = D2D_RECT_F {
-            left: ox + CARD_W as f32 - 38.0,
-            top: oy + 22.0,
-            right: ox + CARD_W as f32 - 14.0,
-            bottom: oy + 46.0,
-        };
-        (prev, play, next, redock)
-    }
-
-    fn lyrics_btn_rect() -> D2D_RECT_F {
-        let ox = FLUID_PAD as f32;
-        let oy = FLUID_PAD as f32;
-        D2D_RECT_F {
-            left: ox + 22.0,
-            top: oy + 22.0,
-            right: ox + 46.0,
-            bottom: oy + 46.0,
-        }
+        hit_test_resize_edges(
+            fx,
+            fy,
+            ox,
+            oy,
+            ox + self.card_w as f32,
+            oy + self.card_h as f32,
+            RESIZE_GRAB,
+            GRIP_SIZE,
+        )
     }
 
     fn hit_test_btn(&self, x: i32, y: i32) -> Option<CardButton> {
         let fx = x as f32;
         let fy = y as f32;
-        let (prev, play, next, redock) = Self::button_rects();
-        let lyrics_btn = Self::lyrics_btn_rect();
+        let m = CardMetrics::compute(self.card_w, self.card_h);
         let in_r = |r: D2D_RECT_F| fx >= r.left && fx <= r.right && fy >= r.top && fy <= r.bottom;
-        if in_r(prev) {
+        if in_r(m.prev_rect) {
             Some(CardButton::Prev)
-        } else if in_r(play) {
+        } else if in_r(m.play_rect) {
             Some(CardButton::PlayPause)
-        } else if in_r(next) {
+        } else if in_r(m.next_rect) {
             Some(CardButton::Next)
-        } else if in_r(redock) {
+        } else if in_r(m.redock_rect) {
             Some(CardButton::Redock)
-        } else if self.lyrics_enabled && !self.lyric_cur_wide.is_empty() && in_r(lyrics_btn) {
+        } else if self.lyrics_enabled && !self.lyric_cur_wide.is_empty() && in_r(m.lyrics_rect) {
             Some(CardButton::LyricsToggle)
         } else {
             None
         }
     }
 
+    fn on_set_cursor(&self) -> bool {
+        let edges = if self.resizing_edges != 0 {
+            self.resizing_edges
+        } else {
+            self.hover_resize_edges
+        };
+        if edges != 0 {
+            return apply_resize_cursor(edges);
+        }
+        let cid = if self.hovered_btn.is_some() {
+            IDC_HAND
+        } else {
+            IDC_ARROW
+        };
+        unsafe {
+            if let Ok(cur) = LoadCursorW(None, cid) {
+                SetCursor(cur);
+                return true;
+            }
+        }
+        false
+    }
+
     fn on_left_down(&mut self, x: i32, y: i32) {
-        if self.hit_test_btn(x, y).is_some() {
+        if is_alt_pressed() {
             return;
         }
+        let fx = x as f32;
+        let fy = y as f32;
+
+        // 1. Edge / corner resize (priority over drag, except explicit buttons)
+        if self.hit_test_btn(x, y).is_none() {
+            let edges = self.hit_resize_edges(fx, fy);
+            if edges != 0 {
+                let mut pt = POINT::default();
+                if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                    self.resizing_edges = edges;
+                    self.resize_start_mouse = pt;
+                    self.resize_start_bounds = (self.pos_x, self.pos_y, self.card_w, self.card_h);
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
+                    return;
+                }
+            }
+        } else {
+            return;
+        }
+
+        // 2. Body drag
         let mut pt = POINT::default();
         let _ = unsafe { GetCursorPos(&mut pt) };
         self.dragging = true;
@@ -711,6 +909,26 @@ impl MusicCardWindow {
             SetCapture(self.hwnd);
         }
         self.ensure_anim_timer();
+    }
+
+    fn on_left_dblclk(&mut self, x: i32, y: i32) {
+        if is_alt_pressed() {
+            return;
+        }
+        let m = CardMetrics::compute(self.card_w, self.card_h);
+        let fx = x as f32;
+        let fy = y as f32;
+        if fx >= m.grip_rect.left - 4.0
+            && fx <= m.grip_rect.right + 4.0
+            && fy >= m.grip_rect.top - 4.0
+            && fy <= m.grip_rect.bottom + 4.0
+        {
+            self.card_w = DEFAULT_CARD_W;
+            self.card_h = DEFAULT_CARD_H;
+            self.surface = None;
+            self.render();
+            self.send_owner_cmd(MUSIC_CMD_POS_SAVED);
+        }
     }
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
@@ -731,6 +949,41 @@ impl MusicCardWindow {
             }
         }
 
+        if self.resizing_edges != 0 {
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                let dx = pt.x - self.resize_start_mouse.x;
+                let dy = pt.y - self.resize_start_mouse.y;
+                let (sx, sy, sw, sh) = self.resize_start_bounds;
+                let (nx, ny, nw, nh) = apply_resize_drag(
+                    self.resizing_edges,
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    dx,
+                    dy,
+                    MIN_CARD_W,
+                    MAX_CARD_W,
+                    MIN_CARD_H,
+                    MAX_CARD_H,
+                );
+                if nx != self.pos_x || ny != self.pos_y || nw != self.card_w || nh != self.card_h {
+                    if nw != self.card_w || nh != self.card_h {
+                        self.surface = None;
+                    }
+                    self.pos_x = nx;
+                    self.pos_y = ny;
+                    self.last_pos_x = nx as f32;
+                    self.last_pos_y = ny as f32;
+                    self.card_w = nw;
+                    self.card_h = nh;
+                    self.render();
+                }
+            }
+            return;
+        }
+
         if self.dragging {
             let mut pt = POINT::default();
             if unsafe { GetCursorPos(&mut pt) }.is_ok() {
@@ -741,28 +994,46 @@ impl MusicCardWindow {
             return;
         }
 
+        let fx = x as f32;
+        let fy = y as f32;
         let hit = self.hit_test_btn(x, y);
+        let edges = if hit.is_none() {
+            self.hit_resize_edges(fx, fy)
+        } else {
+            0
+        };
         let prev_cur = self.cursor_local;
-        self.cursor_local = Some((x as f32, y as f32));
+        self.cursor_local = Some((fx, fy));
         let scfg = global_surface_cfg();
         let spec_moved = scfg.mode == SurfaceMode::LiquidGlass
             && scfg.cursor_specular
             && prev_cur
-                .map(|(px, py)| (px - x as f32).abs() + (py - y as f32).abs() >= 4.0)
+                .map(|(px, py)| (px - fx).abs() + (py - fy).abs() >= 4.0)
                 .unwrap_or(true);
-        if hit != self.hovered_btn || spec_moved {
+        if hit != self.hovered_btn || edges != self.hover_resize_edges || spec_moved {
             self.hovered_btn = hit;
+            self.hover_resize_edges = edges;
+            self.on_set_cursor();
             self.render();
         }
     }
 
     fn on_left_up(&mut self, x: i32, y: i32) {
+        if self.resizing_edges != 0 {
+            self.resizing_edges = 0;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.send_owner_cmd(MUSIC_CMD_POS_SAVED);
+            self.render();
+            return;
+        }
         if self.dragging {
             self.dragging = false;
             unsafe {
                 let _ = ReleaseCapture();
             }
-            let card_bottom_y = self.pos_y + FLUID_PAD + CARD_H;
+            let card_bottom_y = self.pos_y + FLUID_PAD + self.card_h;
             if card_bottom_y >= self.dock_snap_y {
                 self.begin_redock_animation();
             } else {
@@ -771,6 +1042,9 @@ impl MusicCardWindow {
                 self.send_owner_cmd(MUSIC_CMD_POS_SAVED);
                 self.ensure_anim_timer();
             }
+            return;
+        }
+        if is_alt_pressed() {
             return;
         }
 
@@ -789,6 +1063,9 @@ impl MusicCardWindow {
     }
 
     fn on_right_up(&mut self) {
+        if is_alt_pressed() {
+            return;
+        }
         self.begin_redock_animation();
     }
 
@@ -796,9 +1073,63 @@ impl MusicCardWindow {
         self.tracking_mouse = false;
         self.card_hovered = false;
         self.hovered_btn = None;
+        self.hover_resize_edges = 0;
         self.cursor_local = None;
         if !self.anim_running {
             self.render();
+        }
+    }
+
+    fn on_get_minmax_info(&self, mmi: &mut MINMAXINFO) {
+        mmi.ptMinTrackSize.x = MIN_CARD_W + FLUID_PAD * 2;
+        mmi.ptMinTrackSize.y = MIN_CARD_H + FLUID_PAD * 2;
+        mmi.ptMaxTrackSize.x = MAX_CARD_W + FLUID_PAD * 2;
+        mmi.ptMaxTrackSize.y = MAX_CARD_H + FLUID_PAD * 2;
+    }
+
+    fn on_window_pos_changing(&self, wp: &mut WINDOWPOS) {
+        if self.in_internal_present {
+            return;
+        }
+        if (wp.flags.0 & SWP_NOSIZE.0) == 0 {
+            wp.cx = wp
+                .cx
+                .clamp(MIN_CARD_W + FLUID_PAD * 2, MAX_CARD_W + FLUID_PAD * 2);
+            wp.cy = wp
+                .cy
+                .clamp(MIN_CARD_H + FLUID_PAD * 2, MAX_CARD_H + FLUID_PAD * 2);
+        }
+    }
+
+    fn on_window_pos_changed(&mut self, wp: &WINDOWPOS) {
+        if self.in_internal_present || !self.visible {
+            return;
+        }
+        let mut pos_changed = false;
+        let mut size_changed = false;
+
+        if (wp.flags.0 & SWP_NOMOVE.0) == 0 && (wp.x != self.pos_x || wp.y != self.pos_y) {
+            self.pos_x = wp.x;
+            self.pos_y = wp.y;
+            self.last_pos_x = wp.x as f32;
+            self.last_pos_y = wp.y as f32;
+            pos_changed = true;
+        }
+        if (wp.flags.0 & SWP_NOSIZE.0) == 0 {
+            let nw = (wp.cx - FLUID_PAD * 2).clamp(MIN_CARD_W, MAX_CARD_W);
+            let nh = (wp.cy - FLUID_PAD * 2).clamp(MIN_CARD_H, MAX_CARD_H);
+            if nw != self.card_w || nh != self.card_h {
+                self.card_w = nw;
+                self.card_h = nh;
+                self.surface = None;
+                size_changed = true;
+            }
+        }
+        if size_changed {
+            self.render();
+        }
+        if pos_changed || size_changed {
+            self.schedule_debounced_save();
         }
     }
 
@@ -910,17 +1241,23 @@ impl MusicCardWindow {
     }
 
     fn render(&mut self) {
-        let win_w = CARD_W + FLUID_PAD * 2;
-        let win_h = CARD_H + FLUID_PAD * 2;
+        let win_w = self.card_w + FLUID_PAD * 2;
+        let win_h = self.card_h + FLUID_PAD * 2;
+        let m = CardMetrics::compute(self.card_w, self.card_h);
+        self.ensure_text_formats(m.scale);
 
-        if self.surface.is_none() {
+        let need_new_surf = match &self.surface {
+            Some(s) => s.width != win_w || s.height != win_h,
+            None => true,
+        };
+        if need_new_surf {
             self.surface = LayeredSurface::new(win_w, win_h).ok();
         }
         let ox = FLUID_PAD as f32;
         let oy = FLUID_PAD as f32;
-        let cw = CARD_W as f32;
-        let ch = CARD_H as f32;
-        let radius = 22.0;
+        let cw = self.card_w as f32;
+        let ch = self.card_h as f32;
+        let radius = m.radius;
         let is_fluid = self.fluid_energy > 0.02
             || self.viz.active
             || self.dock_pull > 0.02
@@ -1218,17 +1555,12 @@ impl MusicCardWindow {
             };
             rt.SetTransform(&xform);
 
-            // 4. Large Rounded Album Cover at Top (188x188)
-            let art_rect = D2D_RECT_F {
-                left: ox + 16.0,
-                top: oy + 16.0,
-                right: ox + cw - 16.0,
-                bottom: oy + 16.0 + (cw - 32.0),
-            };
+            // 4. Proportional Rounded Album Cover at Top
+            let art_rect = m.art_rect;
             let art_rr = D2D1_ROUNDED_RECT {
                 rect: art_rect,
-                radiusX: 14.0,
-                radiusY: 14.0,
+                radiusX: m.art_radius,
+                radiusY: m.art_radius,
             };
 
             if let Some(ms) = &self.media_state {
@@ -1336,13 +1668,14 @@ impl MusicCardWindow {
                     rt.PushAxisAlignedClip(&art_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     let p = self.lyric_anim.clamp(0.0, 1.0);
                     let ease = 1.0 - (1.0 - p) * (1.0 - p) * (1.0 - p);
-                    let dy = 10.0 * (1.0 - ease);
-                    let pad_x = 10.0;
+                    let art_h = (art_rect.bottom - art_rect.top).max(56.0);
+                    let dy = (art_h * 0.055) * (1.0 - ease);
+                    let pad_x = (10.0 * m.scale).clamp(6.0, 18.0);
                     let lx = art_rect.left + pad_x;
                     let rx = art_rect.right - pad_x;
                     let top = art_rect.top;
 
-                    // Subtle highlight pill behind active line
+                    // Subtle highlight pill behind active line (proportional to cover height)
                     if let Ok(hi) = rt.CreateSolidColorBrush(
                         &D2D1_COLOR_F {
                             r: ms.accent_rgb.0,
@@ -1355,13 +1688,13 @@ impl MusicCardWindow {
                         rt.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
                                 rect: D2D_RECT_F {
-                                    left: art_rect.left + 8.0,
-                                    top: top + 64.0 + dy,
-                                    right: art_rect.right - 8.0,
-                                    bottom: top + 124.0 + dy,
+                                    left: art_rect.left + pad_x * 0.8,
+                                    top: top + art_h * 0.34 + dy,
+                                    right: art_rect.right - pad_x * 0.8,
+                                    bottom: top + art_h * 0.66 + dy,
                                 },
-                                radiusX: 10.0,
-                                radiusY: 10.0,
+                                radiusX: (10.0 * m.scale).clamp(7.0, 16.0),
+                                radiusY: (10.0 * m.scale).clamp(7.0, 16.0),
                             },
                             &hi,
                         );
@@ -1383,9 +1716,9 @@ impl MusicCardWindow {
                                 &self.lyric_dim_fmt,
                                 &D2D_RECT_F {
                                     left: lx,
-                                    top: top + 24.0 + dy * 0.6,
+                                    top: top + art_h * 0.12 + dy * 0.6,
                                     right: rx,
-                                    bottom: top + 62.0 + dy * 0.6,
+                                    bottom: top + art_h * 0.33 + dy * 0.6,
                                 },
                                 &db,
                                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -1409,9 +1742,9 @@ impl MusicCardWindow {
                             &self.lyric_active_fmt,
                             &D2D_RECT_F {
                                 left: lx,
-                                top: top + 64.0 + dy,
+                                top: top + art_h * 0.34 + dy,
                                 right: rx,
-                                bottom: top + 124.0 + dy,
+                                bottom: top + art_h * 0.66 + dy,
                             },
                             &ab,
                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -1435,9 +1768,9 @@ impl MusicCardWindow {
                                 &self.lyric_dim_fmt,
                                 &D2D_RECT_F {
                                     left: lx,
-                                    top: top + 126.0 + dy * 0.6,
+                                    top: top + art_h * 0.67 + dy * 0.6,
                                     right: rx,
-                                    bottom: top + 168.0 + dy * 0.6,
+                                    bottom: top + art_h * 0.89 + dy * 0.6,
                                 },
                                 &nb,
                                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -1451,8 +1784,9 @@ impl MusicCardWindow {
 
                 // Top-left `♪` Live Lyrics toggle pill (shown on hover or when overlay is active)
                 if has_lyrics && (self.card_hovered || self.lyrics_overlay_on) {
-                    let lr = Self::lyrics_btn_rect();
+                    let lr = m.lyrics_rect;
                     let l_hov = self.hovered_btn == Some(CardButton::LyricsToggle);
+                    let l_rad = (lr.right - lr.left) * 0.5;
                     if let Ok(bg) = rt.CreateSolidColorBrush(
                         &D2D1_COLOR_F {
                             r: if self.lyrics_overlay_on { ms.accent_rgb.0 } else { 0.05 },
@@ -1468,8 +1802,8 @@ impl MusicCardWindow {
                                     x: (lr.left + lr.right) * 0.5,
                                     y: (lr.top + lr.bottom) * 0.5,
                                 },
-                                radiusX: 12.0,
-                                radiusY: 12.0,
+                                radiusX: l_rad,
+                                radiusY: l_rad,
                             },
                             &bg,
                         );
@@ -1506,16 +1840,10 @@ impl MusicCardWindow {
                     None,
                 ) {
                     let wide: Vec<u16> = OsStr::new(&ms.title).encode_wide().collect();
-                    let tr = D2D_RECT_F {
-                        left: ox + 16.0,
-                        top: oy + 210.0,
-                        right: ox + cw - 16.0,
-                        bottom: oy + 230.0,
-                    };
                     rt.DrawText(
                         &wide,
                         &self.title_format,
-                        &tr,
+                        &m.title_rect,
                         &tb,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
@@ -1532,16 +1860,10 @@ impl MusicCardWindow {
                         None,
                     ) {
                         let wide: Vec<u16> = OsStr::new(&ms.artist).encode_wide().collect();
-                        let ar = D2D_RECT_F {
-                            left: ox + 16.0,
-                            top: oy + 229.0,
-                            right: ox + cw - 16.0,
-                            bottom: oy + 245.0,
-                        };
                         rt.DrawText(
                             &wide,
                             &self.artist_format,
-                            &ar,
+                            &m.artist_rect,
                             &ab,
                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
                             DWRITE_MEASURING_MODE_NATURAL,
@@ -1550,7 +1872,8 @@ impl MusicCardWindow {
                 }
 
                 // 6. Centered Transport Controls at Bottom + Hover Re-dock Button on Cover Top-Right
-                let (prev_r, play_r, next_r, redock_r) = Self::button_rects();
+                let (prev_r, play_r, next_r, redock_r) =
+                    (m.prev_rect, m.play_rect, m.next_rect, m.redock_rect);
                 let hover_bg = rt.CreateSolidColorBrush(
                     &D2D1_COLOR_F {
                         r: 1.0,
@@ -1622,19 +1945,21 @@ impl MusicCardWindow {
                     }
 
                     if let Ok(gb) = &glyph {
+                        let gs = m.scale;
+                        let sw = (1.7 * gs).clamp(1.3, 2.6);
                         match kind {
                             CardButton::Prev => {
                                 rt.DrawLine(
                                     D2D_POINT_2F {
-                                        x: bx - 5.2,
-                                        y: by - 5.2,
+                                        x: bx - 5.2 * gs,
+                                        y: by - 5.2 * gs,
                                     },
                                     D2D_POINT_2F {
-                                        x: bx - 5.2,
-                                        y: by + 5.2,
+                                        x: bx - 5.2 * gs,
+                                        y: by + 5.2 * gs,
                                     },
                                     gb,
-                                    1.7,
+                                    sw,
                                     None,
                                 );
                                 draw_tri(
@@ -1642,16 +1967,16 @@ impl MusicCardWindow {
                                     rt,
                                     gb,
                                     D2D_POINT_2F {
-                                        x: bx - 3.2,
+                                        x: bx - 3.2 * gs,
                                         y: by,
                                     },
                                     D2D_POINT_2F {
-                                        x: bx + 5.2,
-                                        y: by - 5.2,
+                                        x: bx + 5.2 * gs,
+                                        y: by - 5.2 * gs,
                                     },
                                     D2D_POINT_2F {
-                                        x: bx + 5.2,
-                                        y: by + 5.2,
+                                        x: bx + 5.2 * gs,
+                                        y: by + 5.2 * gs,
                                     },
                                 );
                             }
@@ -1659,19 +1984,19 @@ impl MusicCardWindow {
                                 if ms.is_playing {
                                     rt.FillRectangle(
                                         &D2D_RECT_F {
-                                            left: bx - 4.6,
-                                            top: by - 6.2,
-                                            right: bx - 1.5,
-                                            bottom: by + 6.2,
+                                            left: bx - 4.6 * gs,
+                                            top: by - 6.2 * gs,
+                                            right: bx - 1.5 * gs,
+                                            bottom: by + 6.2 * gs,
                                         },
                                         gb,
                                     );
                                     rt.FillRectangle(
                                         &D2D_RECT_F {
-                                            left: bx + 1.5,
-                                            top: by - 6.2,
-                                            right: bx + 4.6,
-                                            bottom: by + 6.2,
+                                            left: bx + 1.5 * gs,
+                                            top: by - 6.2 * gs,
+                                            right: bx + 4.6 * gs,
+                                            bottom: by + 6.2 * gs,
                                         },
                                         gb,
                                     );
@@ -1681,16 +2006,16 @@ impl MusicCardWindow {
                                         rt,
                                         gb,
                                         D2D_POINT_2F {
-                                            x: bx - 4.0,
-                                            y: by - 6.4,
+                                            x: bx - 4.0 * gs,
+                                            y: by - 6.4 * gs,
                                         },
                                         D2D_POINT_2F {
-                                            x: bx + 6.6,
+                                            x: bx + 6.6 * gs,
                                             y: by,
                                         },
                                         D2D_POINT_2F {
-                                            x: bx - 4.0,
-                                            y: by + 6.4,
+                                            x: bx - 4.0 * gs,
+                                            y: by + 6.4 * gs,
                                         },
                                     );
                                 }
@@ -1701,72 +2026,73 @@ impl MusicCardWindow {
                                     rt,
                                     gb,
                                     D2D_POINT_2F {
-                                        x: bx - 5.2,
-                                        y: by - 5.2,
+                                        x: bx - 5.2 * gs,
+                                        y: by - 5.2 * gs,
                                     },
                                     D2D_POINT_2F {
-                                        x: bx + 3.2,
+                                        x: bx + 3.2 * gs,
                                         y: by,
                                     },
                                     D2D_POINT_2F {
-                                        x: bx - 5.2,
-                                        y: by + 5.2,
+                                        x: bx - 5.2 * gs,
+                                        y: by + 5.2 * gs,
                                     },
                                 );
                                 rt.DrawLine(
                                     D2D_POINT_2F {
-                                        x: bx + 5.2,
-                                        y: by - 5.2,
+                                        x: bx + 5.2 * gs,
+                                        y: by - 5.2 * gs,
                                     },
                                     D2D_POINT_2F {
-                                        x: bx + 5.2,
-                                        y: by + 5.2,
+                                        x: bx + 5.2 * gs,
+                                        y: by + 5.2 * gs,
                                     },
                                     gb,
-                                    1.7,
+                                    sw,
                                     None,
                                 );
                             }
                             CardButton::LyricsToggle => {}
                             CardButton::Redock => {
+                                let rsw = (1.5 * gs).clamp(1.2, 2.2);
                                 rt.DrawLine(
-                                    D2D_POINT_2F { x: bx, y: by - 4.2 },
-                                    D2D_POINT_2F { x: bx, y: by + 2.4 },
+                                    D2D_POINT_2F { x: bx, y: by - 4.2 * gs },
+                                    D2D_POINT_2F { x: bx, y: by + 2.4 * gs },
                                     gb,
-                                    1.5,
+                                    rsw,
                                     None,
                                 );
                                 rt.DrawLine(
                                     D2D_POINT_2F {
-                                        x: bx - 3.2,
-                                        y: by - 0.6,
+                                        x: bx - 3.2 * gs,
+                                        y: by - 0.6 * gs,
                                     },
-                                    D2D_POINT_2F { x: bx, y: by + 2.4 },
+                                    D2D_POINT_2F { x: bx, y: by + 2.4 * gs },
                                     gb,
-                                    1.5,
+                                    rsw,
                                     None,
                                 );
                                 rt.DrawLine(
                                     D2D_POINT_2F {
-                                        x: bx + 3.2,
-                                        y: by - 0.6,
+                                        x: bx + 3.2 * gs,
+                                        y: by - 0.6 * gs,
                                     },
-                                    D2D_POINT_2F { x: bx, y: by + 2.4 },
+                                    D2D_POINT_2F { x: bx, y: by + 2.4 * gs },
                                     gb,
-                                    1.5,
+                                    rsw,
                                     None,
                                 );
                                 rt.DrawLine(
                                     D2D_POINT_2F {
-                                        x: bx - 4.2,
-                                        y: by + 4.8,
+                                        x: bx - 4.2 * gs,
+                                        y: by + 4.8 * gs,
                                     },
                                     D2D_POINT_2F {
-                                        x: bx + 4.2,
-                                        y: by + 4.8,
+                                        x: bx + 4.2 * gs,
+                                        y: by + 4.8 * gs,
                                     },
                                     gb,
-                                    1.5,
+                                    rsw,
                                     None,
                                 );
                             }
@@ -1775,11 +2101,46 @@ impl MusicCardWindow {
                 }
             }
 
+            // 7. Subtle bottom-right resize grip on hover (double-click to reset 220x300)
+            if self.card_hovered || self.resizing_edges != 0 {
+                let gr = m.grip_rect;
+                if let Ok(grip_b) = rt.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: if self.hover_resize_edges != 0 || self.resizing_edges != 0 {
+                            0.46
+                        } else {
+                            0.22
+                        },
+                    },
+                    None,
+                ) {
+                    rt.DrawLine(
+                        D2D_POINT_2F { x: gr.right - 9.0, y: gr.bottom - 2.0 },
+                        D2D_POINT_2F { x: gr.right - 2.0, y: gr.bottom - 9.0 },
+                        &grip_b,
+                        1.3,
+                        None,
+                    );
+                    rt.DrawLine(
+                        D2D_POINT_2F { x: gr.right - 5.0, y: gr.bottom - 2.0 },
+                        D2D_POINT_2F { x: gr.right - 2.0, y: gr.bottom - 5.0 },
+                        &grip_b,
+                        1.3,
+                        None,
+                    );
+                }
+            }
+
             rt.SetTransform(&Matrix3x2::identity());
             let _ = rt.EndDraw(None, None);
         }
 
+        self.in_internal_present = true;
         surf.present(self.hwnd, self.pos_x, self.pos_y);
+        self.in_internal_present = false;
     }
 }
 
@@ -1868,7 +2229,43 @@ unsafe extern "system" fn music_card_wnd_proc(
         WM_TIMER => {
             if wparam.0 == TIMER_FLUID {
                 card.tick_fluid();
+            } else if wparam.0 == TIMER_SAVE_BOUNDS {
+                let _ = KillTimer(hwnd, TIMER_SAVE_BOUNDS);
+                card.send_owner_cmd(MUSIC_CMD_POS_SAVED);
             }
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                card.on_get_minmax_info(mmi);
+            }
+            LRESULT(0)
+        }
+        WM_WINDOWPOSCHANGING => {
+            if lparam.0 != 0 {
+                let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                card.on_window_pos_changing(wp);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_WINDOWPOSCHANGED => {
+            if lparam.0 != 0 {
+                let wp = &*(lparam.0 as *const WINDOWPOS);
+                card.on_window_pos_changed(wp);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SETCURSOR => {
+            if card.on_set_cursor() {
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONDBLCLK => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            card.on_left_dblclk(x, y);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {

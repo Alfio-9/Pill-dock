@@ -402,6 +402,23 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
+fn find_ascii_case_insensitive(haystack: &str, needle_ascii: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle_ascii.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return None;
+    }
+    for i in 0..=(hb.len() - nb.len()) {
+        if hb[i..i + nb.len()].eq_ignore_ascii_case(nb)
+            && haystack.is_char_boundary(i)
+            && haystack.is_char_boundary(i + nb.len())
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
 fn clean_track_name(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     for pat in [
@@ -414,7 +431,7 @@ fn clean_track_name(raw: &str) -> String {
         "(Lyrics)",
         "[Lyrics]",
     ] {
-        if let Some(pos) = s.to_lowercase().find(&pat.to_lowercase()) {
+        while let Some(pos) = find_ascii_case_insensitive(&s, pat) {
             s.replace_range(pos..pos + pat.len(), "");
         }
     }
@@ -471,5 +488,12 @@ mod tests {
     #[test]
     fn url_encode_escapes_spaces_and_unicode() {
         assert_eq!(url_encode("Hello World & More"), "Hello%20World%20%26%20More");
+    }
+
+    #[test]
+    fn clean_track_name_handles_unicode_case_expansion_without_panic() {
+        // Turkish capital I with dot (İ, 2 bytes) expands to 3 bytes on to_lowercase().
+        let title = "İstanbul (Official Video)";
+        assert_eq!(clean_track_name(title), "İstanbul");
     }
 }

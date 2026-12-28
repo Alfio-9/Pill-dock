@@ -11,6 +11,10 @@ use crate::core::config::{
     TopIslandConfig, TopIslandMode, TopIslandPosition, TrayExpandStyle, TrayPosition,
 };
 use crate::core::layered::{trim_working_set, LayeredSurface};
+use crate::core::win_utils::{
+    apply_resize_cursor, apply_resize_drag, hit_test_resize_edges, is_alt_pressed, RESIZE_BOTTOM,
+    RESIZE_RIGHT,
+};
 use crate::system::windows_tracker::launch_app;
 use items::{ActionId, BgTarget, SegId, ToggleId};
 use std::ffi::OsStr;
@@ -41,11 +45,10 @@ use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowLongPtrW, LoadCursorW, PostMessageW,
-    RegisterClassW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-    IDC_SIZEWE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_SETCURSOR, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    SW_SHOW, WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_SETTINGS_CHANGED: u32 = WM_APP + 20;
@@ -63,11 +66,6 @@ const SIDEBAR_W: f32 = 204.0;
 const PAGE_HEADER_H: f32 = 72.0;
 const CONTENT_TOP_OFF: f32 = PAGE_HEADER_H;
 const RESIZE_GRAB: f32 = 8.0;
-
-const RESIZE_L: u8 = 1;
-const RESIZE_R: u8 = 2;
-const RESIZE_T: u8 = 4;
-const RESIZE_B: u8 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SettingsTab {
@@ -412,14 +410,17 @@ impl SettingsWindow {
     }
 
     pub(super) fn notify_owner(&self, save: bool) {
+        self.notify_owner_code(if save { 1 } else { 0 });
+    }
+
+    pub(super) fn notify_owner_reset(&self) {
+        self.notify_owner_code(2);
+    }
+
+    fn notify_owner_code(&self, code: usize) {
         crate::ui::chrome::set_global_surface_cfg(self.config.appearance.surface_cfg());
         unsafe {
-            let _ = PostMessageW(
-                self.owner_hwnd,
-                WM_SETTINGS_CHANGED,
-                WPARAM(if save { 1 } else { 0 }),
-                LPARAM(0),
-            );
+            let _ = PostMessageW(self.owner_hwnd, WM_SETTINGS_CHANGED, WPARAM(code), LPARAM(0));
         }
     }
 

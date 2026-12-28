@@ -450,6 +450,8 @@ impl AltTabWindow {
         self.unregister_thumbnails();
         self.cards.clear();
         self.bitmap_cache.clear();
+        self.bitmap_cache.shrink_to_fit();
+        self.icon_cache.clear();
         self.hovered_card = None;
         self.hovered_close = None;
         self.opened_by_touchpad = false;

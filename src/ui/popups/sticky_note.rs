@@ -2,7 +2,7 @@ use crate::core::config::{
     accent_rgb_key, AccentColor, BackgroundStyle, StickyNoteConfig, SurfaceStyleCfg,
 };
 use crate::core::layered::{trim_working_set, LayeredSurface};
-use crate::core::win_utils::primary_monitor_rect;
+use crate::core::win_utils::{is_alt_pressed, primary_monitor_rect};
 use crate::system::windows_tracker::is_game_active;
 use crate::ui::chrome::{draw_surface, global_surface_cfg, SurfaceSpec};
 use std::ffi::OsStr;
@@ -367,6 +367,9 @@ impl StickyNoteWindow {
     }
 
     fn on_left_down(&mut self, x: i32, y: i32) {
+        if is_alt_pressed() {
+            return;
+        }
         let fx = x as f32;
         let fy = y as f32;
         let oy = SHADOW_PAD as f32;
